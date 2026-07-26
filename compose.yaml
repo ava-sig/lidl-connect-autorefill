@@ -1,0 +1,16 @@
+services:
+  autorefill:
+    image: ava2016/lidl-connect-autorefill:latest
+    build: .
+    restart: unless-stopped
+    environment:
+      LIDL_USERNAME: "${LIDL_USERNAME:?Set LIDL_USERNAME}"
+      LOG_LEVEL: INFO
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+    secrets:
+      - lidl_password
+
+secrets:
+  lidl_password:
+    file: ./secrets/lidl_password
