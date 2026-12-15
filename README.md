@@ -294,7 +294,7 @@ docker compose up -d
 
 Use `--check` for a read-only readiness check. It succeeds only after the
 container has authenticated and used its token to retrieve the
-`REFILLABLE_DATA` quota:
+`REFILLABLE_DATA` quota with finite values and a positive maximum:
 
 ```sh
 docker compose run --rm autorefill --check
@@ -312,9 +312,9 @@ LIDL_AUTOFILL_EVENT {"schema_version":1,"event":"readiness","status":"ready","au
 If Lidl rejects authentication, the initial event reports
 `reason="credentials_rejected"` and `retryable=false`, and the process exits
 with code `20`. If authentication succeeded previously and is rejected during
-a later token refresh, the process emits a `lifecycle` event with
-`status="stopped"` and exits with code `20`. The provisioner should stop and
-sunset that instance and ask the user to enter the password again. Other
+a later token refresh or quota verification, the process emits a `lifecycle`
+event with `status="stopped"` and exits with code `20`. The provisioner should
+stop and sunset that instance and ask the user to enter the password again. Other
 readiness failures use `reason="lidl_check_failed"`,
 `retryable=true`, and exit code `21` in `--check` mode; the daemon keeps
 retrying those failures. Invalid configuration emits
@@ -322,8 +322,8 @@ retrying those failures. Invalid configuration emits
 
 In `--once` mode, a completed refill cycle exits with code `21` if the worker
 does not observe a quota increase during verification. A successful read or
-verified recovery exits with code `0`; credential rejection still exits with
-code `20`.
+verified recovery exits with code `0`; credential rejection during refill
+verification is terminal and exits with code `20`.
 
 The event contains no phone number, password, access token, or quota values.
 The worker keeps the password in process memory for token refreshes but does
@@ -908,8 +908,8 @@ docker compose up -d
 
 Mit `--check` kann die Bereitstellung den Zugang vor einer Aktivierung
 nichtschreibend prüfen. Der Befehl ist erst erfolgreich, wenn sich der
-Container angemeldet und mit seinem Token den `REFILLABLE_DATA`-Daten-Pool
-abgerufen hat:
+Container angemeldet und mit seinem Token den `REFILLABLE_DATA`-Daten-Pool mit
+endlichen Werten und einem positiven Maximum abgerufen hat:
 
 ```sh
 docker compose run --rm autorefill --check
@@ -927,10 +927,11 @@ LIDL_AUTOFILL_EVENT {"schema_version":1,"event":"readiness","status":"ready","au
 
 Lehnt Lidl die Anmeldung ab, enthält das erste Ereignis
 `reason="credentials_rejected"` und `retryable=false`; der Prozess endet mit
-Exit-Code `20`. Wird die Anmeldung bei einer späteren Token-Erneuerung
-abgelehnt, gibt der Prozess ein `lifecycle`-Ereignis mit `status="stopped"`
-aus und endet ebenfalls mit Exit-Code `20`. Die Bereitstellung sollte diese
-Instanz beenden und den Benutzer zur erneuten Eingabe des Passworts auffordern.
+Exit-Code `20`. Wird die Anmeldung bei einer späteren Token-Erneuerung oder
+Quota-Überprüfung abgelehnt, gibt der Prozess ein `lifecycle`-Ereignis mit
+`status="stopped"` aus und endet ebenfalls mit Exit-Code `20`. Die
+Bereitstellung sollte diese Instanz beenden und den Benutzer zur erneuten
+Eingabe des Passworts auffordern.
 Andere Bereitschaftsfehler verwenden `reason="lidl_check_failed"`,
 `retryable=true` und im `--check`-Modus Exit-Code `21`; der Daemon versucht es
 bei solchen Fehlern erneut. Eine ungültige Konfiguration wird mit
@@ -939,7 +940,8 @@ bei solchen Fehlern erneut. Eine ungültige Konfiguration wird mit
 Im `--once`-Modus endet ein abgeschlossener Nachladeversuch mit Exit-Code `21`,
 wenn der Worker während der Überprüfung keinen Anstieg des Datenvolumens
 feststellt. Eine erfolgreiche Abfrage oder bestätigte Erholung endet mit
-Exit-Code `0`; bei abgelehnten Zugangsdaten gilt weiterhin Exit-Code `20`.
+Exit-Code `0`; eine Ablehnung der Zugangsdaten während der Überprüfung ist
+endgültig und endet mit Exit-Code `20`.
 
 Das Ereignis enthält weder Rufnummer noch Passwort, Zugriffstoken oder
 Quota-Werte. Der Worker hält das Passwort für Token-Erneuerungen im

@@ -14,6 +14,7 @@ from app import (
     KNOWN_REFILL_ERROR_TEXT,
     RefillDaemon,
     _is_known_refill_response,
+    check_readiness,
     load_config,
 )
 
@@ -59,6 +60,25 @@ class DaemonTests(unittest.TestCase):
         daemon = RefillDaemon(config(), client, sleep=lambda _: None)
         self.assertEqual(daemon.cycle(), 60)
         self.assertEqual(client.refills, 0)
+
+    def test_invalid_quota_values_fail_readiness_and_never_refill(self):
+        invalid_buckets = (
+            {"left": float("nan"), "max": 1},
+            {"left": 0, "max": float("nan")},
+            {"left": float("inf"), "max": 1},
+            {"left": 0, "max": 0},
+            {"left": True, "max": 1},
+        )
+        for bucket in invalid_buckets:
+            with self.subTest(bucket=bucket):
+                with self.assertRaises(ApiError):
+                    check_readiness(FakeClient([bucket]))
+
+                client = FakeClient([bucket])
+                daemon = RefillDaemon(config(), client, sleep=lambda _: None)
+                with self.assertRaises(ApiError):
+                    daemon.cycle()
+                self.assertEqual(client.refills, 0)
 
     def test_uses_fast_poll_near_empty(self):
         client = FakeClient([{"left": 0.075, "max": 1}])
@@ -184,6 +204,33 @@ class DaemonTests(unittest.TestCase):
 
         with patch("app._emit_event"):
             self.assertEqual(daemon.run(once=True), 0)
+
+    def test_credentials_rejection_during_refill_verification_is_terminal(self):
+        class VerificationRejectingClient:
+            calls = 0
+            refills = 0
+
+            def refillable_bucket(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"left": 0, "max": 1}
+                raise CredentialsRejected(401, "rejected during verification")
+
+            def request_refill(self):
+                self.refills += 1
+                return 500, {}
+
+        client = VerificationRejectingClient()
+        daemon = RefillDaemon(config(), client, sleep=lambda _: None)
+
+        with patch("app._emit_event") as emit_event:
+            self.assertEqual(daemon.run(once=True), EXIT_CREDENTIALS_REJECTED)
+        self.assertEqual(client.refills, 1)
+        event = emit_event.call_args.args[0]
+        self.assertEqual(event["event"], "lifecycle")
+        self.assertEqual(event["status"], "stopped")
+        self.assertEqual(event["reason"], "credentials_rejected")
+        self.assertFalse(event["retryable"])
 
     def test_credentials_rejection_after_readiness_emits_terminal_event(self):
         class RefreshRejectingClient:

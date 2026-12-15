@@ -77,6 +77,25 @@ class CredentialsRejected(ApiError):
     """The provider rejected the credentials or requires account action."""
 
 
+def _validated_quota_values(
+    bucket: dict[str, Any], status: int = 200
+) -> tuple[float, float]:
+    if not isinstance(bucket, dict):
+        raise ApiError(status, "REFILLABLE_DATA bucket was not an object")
+    raw_left = bucket.get("left")
+    raw_maximum = bucket.get("max")
+    if isinstance(raw_left, bool) or isinstance(raw_maximum, bool):
+        raise ApiError(status, "REFILLABLE_DATA quota values were invalid")
+    try:
+        left = float(raw_left)
+        maximum = float(raw_maximum)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ApiError(status, "REFILLABLE_DATA quota values were invalid") from exc
+    if not math.isfinite(left) or not math.isfinite(maximum) or maximum <= 0:
+        raise ApiError(status, "REFILLABLE_DATA quota values were not finite and valid")
+    return left, maximum
+
+
 @dataclass(frozen=True)
 class Config:
     username: str
@@ -403,9 +422,13 @@ class LidlClient:
             raise ApiError(status, _safe_error(body))
         try:
             buckets = body["data"]["consumptions"]["consumptionsForUnit"]
-            return next(bucket for bucket in buckets if bucket["type"] == "REFILLABLE_DATA")
+            bucket = next(
+                bucket for bucket in buckets if bucket["type"] == "REFILLABLE_DATA"
+            )
         except (KeyError, TypeError, StopIteration) as exc:
             raise ApiError(status, "REFILLABLE_DATA bucket was not present") from exc
+        _validated_quota_values(bucket, status)
+        return bucket
 
     def request_refill(self) -> tuple[int, dict[str, Any]]:
         return self.graphql(
@@ -543,8 +566,7 @@ def _readiness_event(
 def check_readiness(client: LidlClient) -> None:
     """Authenticate and fetch the refillable quota without requesting a refill."""
     bucket = client.refillable_bucket()
-    float(bucket["left"])
-    float(bucket["max"])
+    _validated_quota_values(bucket)
 
 
 class RefillDaemon:
@@ -640,8 +662,7 @@ class RefillDaemon:
     def cycle(self) -> int:
         self.last_cycle_failed = False
         before = self.client.refillable_bucket()
-        left = float(before["left"])
-        maximum = float(before["max"])
+        left, maximum = _validated_quota_values(before)
         LOG.info("Refill bucket: %.3f GB left of %.3f GB", left, maximum)
         self._observe_usage(left)
         if self.readiness_status != "ready":
@@ -717,7 +738,9 @@ class RefillDaemon:
             self.sleep(self.config.verification_delay_seconds)
             try:
                 after = self.client.refillable_bucket()
-                new_left = float(after["left"])
+                new_left, _ = _validated_quota_values(after)
+            except CredentialsRejected:
+                raise
             except (ApiError, KeyError, TypeError, ValueError) as exc:
                 LOG.warning(
                     "Verification check %d/%d failed: %s",
