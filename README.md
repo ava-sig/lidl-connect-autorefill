@@ -1,5 +1,7 @@
 # Lidl Connect automatic 1 GB refill
 
+[Official service](https://lidl-connect-autorefill.de) · [Source code](https://github.com/ava-sig/lidl-connect-autorefill)
+
 [English](#english) · [Deutsch](#deutsch)
 
 <a id="english"></a>
@@ -55,39 +57,65 @@ The control loop is deterministic:
    token.
 2. Query the GraphQL `consumptions` operation.
 3. Find the bucket whose type is `REFILLABLE_DATA`.
-4. Poll every five minutes normally and every 30 seconds near depletion.
+4. Poll every minute while usage is quiet. An observed quota decrease starts
+   10-second activity pulses; near depletion or a rate-based warning also
+   increases polling frequency.
 5. At or below the configured threshold (0.05 GB by default), execute
    `bookTariffOptionsDirect` with tariff option `CCS_92061`.
-6. Query `consumptions` again and verify that the refillable quota increased.
+6. Query `consumptions` again to see whether the refillable bucket recovered.
+
+### Account access and actions
+
+The official service is operated at
+[lidl-connect-autorefill.de](https://lidl-connect-autorefill.de). The public
+[source repository](https://github.com/ava-sig/lidl-connect-autorefill) shows
+the worker's complete request logic. Its client allows only `POST /token` and
+`POST /graphql`, with two GraphQL operations:
+
+- `consumptions` is a read-only query. It requests only `type`, `left`, and
+  `max`, then uses the `REFILLABLE_DATA` entry. Lidl's response contains the
+  consumption bucket list; the worker does not request profile, address,
+  payment, or message data.
+- `bookTariffOptionsDirect` is the only mutation. Its variables are restricted
+  to tariff option `CCS_92061`, the included 1 GB refill described above.
+
+The client rejects other API paths, GraphQL operations, queries, and mutation
+variables before sending them. There is no code to change a password or tariff
+plan. The password is sent only to `/token` to obtain an access token. This
+describes requests made by this source revision; Lidl controls the permissions
+granted to its access token. A deployment should identify the public source
+revision used to build its image so users can compare the running release with
+the code.
 
 From the second observation onward, the daemon calculates a smoothed usage
-rate and logs it in MB/min together with the estimated time remaining. It
-projects whether the bucket can survive one more normal polling interval plus a
-configurable safety window. If not, it enters 30-second fast polling even when
-the fixed near-empty threshold has not yet been reached.
+rate and logs it in MB/min together with the estimated time remaining. Any
+observed decrease in quota starts a polling pulse every 10 seconds for at least
+two minutes after the latest observed use; further decreases extend the pulse.
+This detects activity sooner and gives the rate estimate more frequent samples.
+The daemon also projects whether the bucket can survive one normal polling
+interval plus a configurable safety window. If that projection is risky, it
+uses the 10-second interval even if no activity pulse is active. When no recent
+use or rate-based warning exists, polling returns to the one-minute interval;
+the fixed near-empty threshold still enables 30-second polling.
 
-The verification step is important. The booking endpoint has been observed
-returning HTTP 500 even when the refill was successfully provisioned and
-confirmed by SMS. The provider's explicit business confirmation is:
+A pulse reacts to quota use after Lidl reports it; it cannot predict an
+unobserved download. When quota requests succeed, the one-minute quiet interval
+bounds the initial detection delay, plus request time. Transient API errors can
+extend that delay because the worker backs off before retrying. A download that
+can consume the bucket in less than the quiet interval may still exhaust it
+before the worker sees the change.
+Shortening `poll_interval_seconds` narrows this blind interval at the cost of
+more Lidl requests. The defaults produce about 60 quota checks per quiet hour
+and up to 360 checks per hour while a 10-second pulse is active. Lidl does not
+publish this API for third-party integrations, so the request frequency should
+be monitored for service errors.
 
-```text
-Deine Unlimited Nachbuchoption ist jetzt gebucht. Dein Lidl Connect Team.
-```
+### Provider responses and recovery
 
-The daemon cannot read incoming SMS messages, so its machine-observable
-verification signal is the subsequent increase in the consumption state. The
-mutation's HTTP status is not authoritative.
+#### Refill results
 
-Provisioning can also become visible after the first follow-up query. The
-service therefore verifies every ten seconds for up to five minutes before
-classifying an attempt as unverified. Cooldown and exponential-backoff logic
-prevent repeated booking attempts if the quota still does not increase.
-
-### Known HTTP 500 refill response
-
-Observed refill requests consistently return HTTP 500 with this generic
-GraphQL error even when the 1 GB refill is subsequently provisioned and
-confirmed by SMS:
+Lidl has been observed returning HTTP 500 with a generic GraphQL customer
+service error after a refill request, including this response:
 
 ```json
 {
@@ -99,31 +127,63 @@ confirmed by SMS:
 }
 ```
 
-This appears to describe a separate backend or response-generation failure
-after the refill command has been accepted. It is not reliable evidence that
-the business operation failed.
+This appears to be a backend or response-generation error after the refill
+command is accepted; it is not reliable evidence that the booking failed. The
+worker recognizes it only when the status is `500`, the response contains a
+GraphQL `errors` array, and one error message begins with Lidl's known
+customer-service text. It logs this match as a known, non-authoritative result
+and starts the quota-verification window. Other HTTP 500 responses are logged
+as unknown backend errors. Recognizing this response alone never counts as a
+successful refill.
 
-The daemon explicitly recognizes this response only when all of the following
-match:
+Lidl's explicit confirmation to the account holder is the SMS:
 
-- HTTP status is `500`.
-- The response contains a GraphQL `errors` array.
-- Its message begins with the known Lidl customer-service text and telephone
-  number.
+```text
+Deine Unlimited Nachbuchoption ist jetzt gebucht. Dein Lidl Connect Team.
+```
 
-It records the response in the container log as a known, non-authoritative
-outcome and begins the normal quota-verification window. Other HTTP 500
-responses remain classified and logged as unknown backend errors. Recognition
-of this response never counts as successful provisioning. For the account
-holder, receipt of
-`Deine Unlimited Nachbuchoption ist jetzt gebucht. Dein Lidl Connect Team.`
-is Lidl's explicit success confirmation. Within the daemon, which cannot read
-SMS, an increase in `REFILLABLE_DATA.left` is the operational verification
-signal.
+The worker cannot read SMS or correlate a quota change with a specific request.
+It checks the bucket every ten seconds for up to five minutes after an attempt.
+If the quota rises, it logs that an increase was observed after the attempt.
+A manual SMS refill in that window produces the same signal, so the worker can
+confirm that the bucket recovered but cannot attribute the refill to its own
+mutation. If no increase appears, it backs off before trying again.
 
-If `%` appears immediately after the JSON in an interactive zsh terminal, it
-is zsh's prompt/unterminated-line marker and is not part of Lidl's response
-body.
+If `%` appears immediately after the JSON error in an interactive zsh terminal,
+it is zsh's prompt marker and is not part of Lidl's response.
+
+#### HTTP 503 and maintenance
+
+HTTP 503 means the API is currently unavailable. The worker treats it as a
+retryable service error, remains active, and backs off between retries up to the
+configured maximum. It does not interpret 503 as a password rejection or emit a
+terminal credential-rejection event. If a refill request receives 503, its
+outcome may be ambiguous, so the worker checks the quota before another refill
+attempt.
+
+Lidl's error body is not always a JSON object. It may be a JSON string or
+non-JSON content such as a maintenance page. The worker records the status,
+endpoint, `Content-Type`, body length, and response type. It does not log the
+full body. Set `LOG_LEVEL=DEBUG` for a single diagnostic run to see a bounded,
+best-effort redacted text preview; treat that preview as potentially sensitive
+and return to `INFO` afterward. Internally, non-object responses become a small
+`raw_error` marker so the normal handlers can classify the response safely
+instead of assuming every body supports object operations. Such a response is
+not treated as token or quota data; if it follows a refill request, quota
+verification still determines whether the bucket recovered.
+
+A read-only `--check` on 15 December 2026 received HTTP 503 with
+`Content-Type: application/json` and a 13-character body from `POST /token`:
+
+```json
+"Maintenance"
+```
+
+This is a JSON string, not an object. The diagnostic logged its response type
+and, at DEBUG level, the preview. It returned
+`reason="lidl_check_failed"` with `retryable=true`. Because the check is
+read-only, it did not request a refill. In daemon mode, the worker remains
+active and retries after a backoff delay.
 
 ## Run directly from Docker Hub (no clone)
 
@@ -135,7 +195,6 @@ docker pull ava2016/lidl-connect-autorefill:latest
 
 docker run -d \
   --name lidl-connect-autorefill \
-  --restart unless-stopped \
   -e LIDL_USERNAME='01xxxxxxxxx' \
   -e LIDL_PASSWORD='YOUR_LIDL_ACCOUNT_PASSWORD' \
   -e LIDL_FAST_POLL_SAFETY_SECONDS=60 \
@@ -159,7 +218,6 @@ docker rm -f lidl-connect-autorefill
 
 docker run -d \
   --name lidl-connect-autorefill \
-  --restart unless-stopped \
   -e LIDL_USERNAME='01xxxxxxxxx' \
   -e LIDL_PASSWORD='YOUR_LIDL_ACCOUNT_PASSWORD' \
   -e LIDL_FAST_POLL_SAFETY_SECONDS=60 \
@@ -229,6 +287,52 @@ Then start continuous operation:
 docker compose up -d
 ```
 
+## Provisioning integration
+
+Use `--check` for a read-only readiness check. It succeeds only after the
+container has authenticated and used its token to retrieve the
+`REFILLABLE_DATA` quota:
+
+```sh
+docker compose run --rm autorefill --check
+```
+
+The command emits one machine-readable event on stdout. A running daemon emits
+the same readiness event after its first successful quota query. Events use the
+`LIDL_AUTOFILL_EVENT ` prefix so a provisioner can distinguish them from normal
+logs. The JSON event schema is versioned with `schema_version`:
+
+```text
+LIDL_AUTOFILL_EVENT {"schema_version":1,"event":"readiness","status":"ready","authenticated":true,"quota_read":true}
+```
+
+If Lidl rejects authentication, the initial event reports
+`reason="credentials_rejected"` and `retryable=false`, and the process exits
+with code `20`. If authentication succeeded previously and is rejected during
+a later token refresh, the process emits a `lifecycle` event with
+`status="stopped"` and exits with code `20`. The provisioner should stop and
+sunset that instance and ask the user to enter the password again. Other
+readiness failures use `reason="lidl_check_failed"`,
+`retryable=true`, and exit code `21` in `--check` mode; the daemon keeps
+retrying those failures. Invalid configuration emits
+`reason="invalid_configuration"` and exits with code `2`.
+
+The event contains no phone number, password, access token, or quota values.
+The worker keeps the password in process memory for token refreshes but does
+not write it to disk. The provisioning service must not retain the password;
+if the process or container must be recreated, the user must enter it again.
+If the password changes, the worker stops when Lidl next rejects an
+authentication or token refresh; an existing token may remain valid until
+then.
+
+An explicit stop emits a `lifecycle` event with
+`reason="requested_stop"`. Authentication rejection and explicit user stop
+are terminal worker states. The provisioning service owns payment and
+entitlement records; stopping or losing authentication does not prorate or
+refund the paid amount. Do not configure an automatic container restart policy:
+the daemon retries transient API failures itself, while terminal credential
+rejection must leave the worker stopped.
+
 ## Credentials and secrets
 
 The default configuration deliberately separates credentials:
@@ -241,7 +345,9 @@ The password file is preferable to a normal environment variable because
 container environments are easy to display with diagnostic and inspection
 tools. A local Compose secret is not a remote secret vault, but it reduces
 accidental disclosure through shell history, environment dumps, and container
-metadata.
+metadata. This self-hosted example keeps the source password file on the host;
+a provisioning service should avoid putting the password in its database and
+should inject it only for the lifetime of the worker instance.
 
 The following are excluded from both Git and the Docker build context:
 
@@ -273,8 +379,10 @@ password_file: /run/secrets/lidl_password
 refill_threshold_gb: 0.05
 near_empty_threshold_gb: 0.10
 
-poll_interval_seconds: 300
+poll_interval_seconds: 60
 near_empty_poll_interval_seconds: 30
+activity_poll_interval_seconds: 10
+activity_pulse_duration_seconds: 120
 fast_poll_safety_seconds: 60
 usage_rate_smoothing: 0.5
 verification_delay_seconds: 10
@@ -288,6 +396,15 @@ request_timeout_seconds: 30
 Lidl permits `CCS_92061` during the lifetime of the active refill bucket,
 including after it reaches zero. The default threshold requests the next refill
 with approximately 50 MB remaining to reduce the chance of an interruption.
+
+`poll_interval_seconds` sets the quiet-time check interval. After any observed
+quota decrease, the worker polls every `activity_poll_interval_seconds` for at
+least `activity_pulse_duration_seconds`; continued use extends the pulse. A
+rate-based runway warning also selects that faster interval. With the defaults,
+the worker checks every 60 seconds while quiet and every 10 seconds during an
+activity pulse. These readings cannot reveal a download before the next check,
+so reduce the quiet interval if a one-minute detection window is too long. More
+frequent polling means more requests to Lidl's unpublished API.
 
 The configuration format is intentionally limited to a flat YAML mapping of
 scalar values.
@@ -386,7 +503,6 @@ Use a `compose.yaml` that points to the published image:
 services:
   autorefill:
     image: ava2016/lidl-connect-autorefill:latest
-    restart: unless-stopped
     environment:
       LIDL_USERNAME: "${LIDL_USERNAME:?Set LIDL_USERNAME}"
       LOG_LEVEL: INFO
@@ -518,45 +634,72 @@ Der Ablauf ist vollständig deterministisch:
    gültiges Zugriffstoken.
 2. Er fragt über GraphQL die Operation `consumptions` ab.
 3. Er sucht den Daten-Pool vom Typ `REFILLABLE_DATA`.
-4. Normalerweise wird alle fünf Minuten geprüft; kurz vor Verbrauch alle
-   30 Sekunden.
+4. Bei ruhigem Daten-Pool wird einmal pro Minute geprüft. Sobald ein Rückgang
+   beobachtet wird, startet eine zehnsekündige Abfragephase; kurz vor Verbrauch
+   wird ebenfalls häufiger geprüft.
 5. Sobald der konfigurierbare Grenzwert erreicht oder unterschritten wird
    (standardmäßig 0,05 GB), führt der Dienst `bookTariffOptionsDirect` mit der
    Tarifoption `CCS_92061` aus.
-6. Danach fragt er `consumptions` erneut ab und überprüft, ob das nachladbare
-   Datenvolumen tatsächlich gestiegen ist.
+6. Danach fragt er `consumptions` erneut ab, um zu prüfen, ob sich der
+   nachladbare Daten-Pool erholt hat.
+
+### Kontozugriff und Aktionen
+
+Der offizielle Dienst wird unter
+[lidl-connect-autorefill.de](https://lidl-connect-autorefill.de) betrieben.
+Das öffentliche [Quellcode-Repository](https://github.com/ava-sig/lidl-connect-autorefill)
+zeigt die vollständige Request-Logik des Workers. Sein Client erlaubt nur
+`POST /token` und `POST /graphql` sowie zwei GraphQL-Operationen:
+
+- `consumptions` ist eine reine Leseabfrage. Sie fordert nur `type`, `left` und
+  `max` an und verwendet anschließend den Eintrag `REFILLABLE_DATA`. Die
+  Antwort von Lidl enthält die Liste der Verbrauchs-Pools; der Worker fordert
+  keine Profil-, Adress-, Zahlungs- oder Nachrichtendaten an.
+- `bookTariffOptionsDirect` ist die einzige Mutation. Ihre Variablen sind auf
+  die Tarifoption `CCS_92061` beschränkt, die oben beschriebene enthaltene
+  1-GB-Nachladung.
+
+Der Client weist andere API-Pfade, GraphQL-Operationen, Abfragen und
+Mutationsvariablen zurück, bevor er sie sendet. Es gibt keinen Code zum Ändern
+des Passworts oder des Tarifplans. Das Passwort wird nur an `/token` gesendet,
+um ein Zugriffstoken zu erhalten. Dies beschreibt die Requests dieser
+Quellcode-Version; Lidl bestimmt die Berechtigungen des Zugriffstokens. Eine
+Bereitstellung sollte die öffentliche Quellcode-Version angeben, aus der ihr
+Image gebaut wurde, damit Nutzer das laufende Release mit dem Code vergleichen
+können.
 
 Ab der zweiten Beobachtung berechnet der Dienst eine geglättete
 Verbrauchsrate. Er protokolliert sie in MB/min zusammen mit der geschätzten
-Restlaufzeit. Anschließend wird hochgerechnet, ob der Daten-Pool noch ein
-normales Abfrageintervall zuzüglich eines konfigurierbaren Sicherheitspuffers
-übersteht. Falls nicht, beginnt die schnelle 30-Sekunden-Abfrage bereits vor
-Erreichen des festen Grenzwerts.
+Restlaufzeit. Jeder beobachtete Rückgang des Datenvolumens startet eine
+Abfragephase im Abstand von zehn Sekunden, die mindestens zwei Minuten nach dem
+letzten beobachteten Verbrauch andauert. Weitere Rückgänge verlängern diese
+Phase und liefern der Verbrauchsschätzung häufigere Messwerte. Zusätzlich wird
+hochgerechnet, ob der Daten-Pool noch ein normales Abfrageintervall zuzüglich
+eines konfigurierbaren Sicherheitspuffers übersteht. Bei einem zu knappen
+Zeitfenster nutzt der Dienst ebenfalls die zehnsekündige Abfrage, auch ohne
+aktive Abfragephase. Wenn weder Verbrauch noch ein risikoreicher Verlauf
+beobachtet wird, kehrt er zum einminütigen Intervall zurück. Der feste
+Grenzwert für fast leere Pools aktiviert weiterhin die 30-Sekunden-Abfrage.
 
-Der letzte Schritt ist wichtig: Der Buchungsendpunkt wurde dabei beobachtet, wie
-er HTTP 500 zurückgab, obwohl die Nachladung erfolgreich bereitgestellt und per
-SMS bestätigt wurde. Die ausdrückliche geschäftliche Bestätigung des Anbieters
-lautet:
+Eine Abfragephase reagiert auf einen Rückgang, sobald Lidl ihn in der Antwort
+meldet; sie kann einen noch nicht beobachteten Download nicht vorhersagen. Das
+einminütige Ruheintervall begrenzt bei erfolgreichen Abfragen die erste
+Erkennungslücke zuzüglich Anfragezeit. Vorübergehende API-Fehler können sie
+verlängern, weil der Worker vor dem nächsten Versuch wartet. Wird der Daten-Pool
+schneller als das Ruheintervall geleert, kann er vor der nächsten Beobachtung
+erschöpft sein. Ein kürzeres
+`poll_interval_seconds` verkleinert diese Lücke, erhöht aber die Zahl der
+Lidl-Anfragen. Mit den Standardwerten entstehen etwa 60 Abfragen pro ruhiger
+Stunde und bis zu 360 Abfragen pro Stunde während einer aktiven zehnsekündigen
+Phase. Lidl veröffentlicht diese API nicht für Drittanbieter; daher sollte die
+Anfragefrequenz auf Servicefehler überwacht werden.
 
-```text
-Deine Unlimited Nachbuchoption ist jetzt gebucht. Dein Lidl Connect Team.
-```
+### Antworten des Anbieters und Wiederherstellung
 
-Der Dienst kann eingehende SMS nicht lesen. Als maschinell beobachtbares
-Prüfsignal verwendet er deshalb den anschließenden Anstieg des gemeldeten
-Datenvolumens. Der HTTP-Status der Mutation ist nicht maßgeblich.
+#### Ergebnis der Nachbuchung
 
-Die Bereitstellung kann außerdem erst nach der ersten Kontrollabfrage sichtbar
-werden. Deshalb prüft der Dienst bis zu fünf Minuten lang alle zehn Sekunden,
-bevor ein Versuch als unbestätigt gilt. Eine Abkühlzeit und exponentiell
-steigende Wartezeiten verhindern wiederholte Buchungsversuche, falls das
-Datenvolumen weiterhin nicht steigt.
-
-### Bekannte HTTP-500-Antwort beim Nachladen
-
-Bei den beobachteten Nachladeversuchen liefert der Endpunkt regelmäßig HTTP 500
-mit diesem allgemeinen GraphQL-Fehler zurück, obwohl das 1-GB-Paket anschließend
-bereitgestellt und per SMS bestätigt wird:
+Lidl hat nach einer Nachbuchungsanfrage bereits HTTP 500 mit einem allgemeinen
+GraphQL-Kundenservicefehler zurückgegeben, zum Beispiel diese Antwort:
 
 ```json
 {
@@ -568,33 +711,72 @@ bereitgestellt und per SMS bestätigt wird:
 }
 ```
 
-Die Antwort scheint auf einen getrennten Backend- oder Antwortfehler
-hinzuweisen, der auftritt, nachdem der Nachladebefehl bereits angenommen wurde.
-Sie ist kein verlässlicher Beleg dafür, dass der Geschäftsvorgang fehlgeschlagen
-ist.
+Das deutet auf einen Backend- oder Antwortfehler hin, nachdem der
+Nachladebefehl angenommen wurde. Es ist kein verlässlicher Beleg dafür, dass
+die Buchung fehlgeschlagen ist. Der Worker erkennt die Antwort nur bei HTTP
+500, einem GraphQL-Array `errors` und einer Fehlermeldung, die mit Lidls
+bekanntem Kundenservice-Text beginnt. Er protokolliert den Treffer als bekanntes,
+nicht maßgebliches Ergebnis und prüft anschließend das Datenvolumen. Andere
+HTTP-500-Antworten werden als unbekannte Backend-Fehler protokolliert. Das
+Erkennen dieser Antwort allein gilt nie als erfolgreiche Nachbuchung.
 
-Der Dienst erkennt diese Antwort nur dann ausdrücklich, wenn alle folgenden
-Merkmale übereinstimmen:
+Lidls ausdrückliche Bestätigung an den Kontoinhaber ist diese SMS:
 
-- Der HTTP-Status lautet `500`.
-- Die Antwort enthält ein GraphQL-Array `errors`.
-- Die Meldung beginnt mit dem bekannten Lidl-Kundenservice-Text einschließlich
-  der Rufnummer.
+```text
+Deine Unlimited Nachbuchoption ist jetzt gebucht. Dein Lidl Connect Team.
+```
 
-Die Antwort wird im Container-Protokoll als bekanntes, nicht maßgebliches
-Ergebnis festgehalten. Anschließend beginnt das normale Zeitfenster zur
-Überprüfung des Datenvolumens. Andere HTTP-500-Antworten werden weiterhin als
-unbekannte Backend-Fehler eingestuft und protokolliert. Das Erkennen dieser
-Antwort gilt niemals als erfolgreiche Bereitstellung. Für den Kontoinhaber ist
-der Empfang von
-`Deine Unlimited Nachbuchoption ist jetzt gebucht. Dein Lidl Connect Team.`
-die ausdrückliche Erfolgsbestätigung von Lidl. Innerhalb des Dienstes, der
-keine SMS lesen kann, dient ein Anstieg von `REFILLABLE_DATA.left` als
-technisches Prüfsignal.
+Der Worker kann keine SMS lesen und eine Änderung des Datenvolumens keiner
+bestimmten Anfrage zuordnen. Nach einem Versuch prüft er den Daten-Pool bis zu
+fünf Minuten lang alle zehn Sekunden. Steigt das Volumen, protokolliert er, dass
+nach dem Versuch ein Anstieg beobachtet wurde. Eine manuelle SMS-Nachbuchung im
+gleichen Zeitraum erzeugt dasselbe Signal. Der Worker kann also die Erholung
+des Daten-Pools feststellen, aber nicht belegen, dass seine Mutation die
+Nachbuchung ausgelöst hat. Bleibt der Anstieg aus, wartet der Worker mit einem
+Backoff, bevor er es erneut versucht.
 
-Erscheint in einem interaktiven zsh-Terminal direkt hinter dem JSON ein `%`,
-gehört dieses Zeichen zur zsh-Eingabeaufforderung beziehungsweise markiert eine
-fehlende abschließende Zeile. Es ist kein Bestandteil der Lidl-Antwort.
+Erscheint in einem interaktiven zsh-Terminal direkt hinter dem JSON-Fehler ein
+`%`, gehört dieses Zeichen zur zsh-Eingabeaufforderung und nicht zur
+Lidl-Antwort.
+
+### HTTP 503 und Wartungsantworten
+
+HTTP 503 bedeutet, dass die API derzeit nicht verfügbar ist. Der Worker
+behandelt ihn als vorübergehenden Fehler, bleibt aktiv und wartet zwischen
+erneuten Versuchen immer länger, höchstens bis zur konfigurierten Obergrenze.
+Der Status wird nicht als abgelehnte Anmeldung gewertet und löst kein endgültiges
+Ereignis wegen ungültiger Zugangsdaten aus. Bei HTTP 503 auf eine
+Nachbuchungsanfrage kann das Ergebnis unklar sein; daher prüft der Worker das
+Datenvolumen, bevor er einen weiteren Versuch zulässt.
+
+Eine Fehlerantwort kann ein JSON-Objekt, eine JSON-Zeichenkette oder ein
+Nicht-JSON-Inhalt wie eine Wartungsseite sein. Der Worker protokolliert
+HTTP-Status, Endpunkt, `Content-Type`, Länge und erkannten Antworttyp, aber nicht
+den vollständigen Antworttext. Für einen einzelnen Diagnose-Durchlauf kann
+`LOG_LEVEL=DEBUG` gesetzt werden. Dann erscheint eine begrenzte, nach bestem
+Bemühen bereinigte Textvorschau. Auch diese Vorschau sollte als möglicherweise
+vertraulich behandelt werden; anschließend sollte wieder `INFO` verwendet
+werden. Intern ersetzt der Worker Nicht-Objekt-Antworten durch einen kleinen
+`raw_error`-Marker. So können die normalen Handler die Antwort sicher
+klassifizieren, ohne vorauszusetzen, dass jeder Body Objektzugriffe unterstützt.
+Eine solche Antwort gilt nicht als Token- oder Datenvolumen-Antwort; nach einer
+Nachbuchungsanfrage entscheidet weiterhin die Prüfung des Daten-Pools, ob er
+sich erholt hat.
+
+Ein schreibgeschützter `--check` erhielt am 15. Dezember 2026 für `POST /token`
+HTTP 503 mit `Content-Type: application/json` und einem 13 Zeichen langen Body
+(einschließlich Anführungszeichen):
+
+```json
+"Maintenance"
+```
+
+Der Body ist eine JSON-Zeichenkette statt eines Objekts. Bei `DEBUG` protokollierte
+die Diagnose den Antworttyp und eine bereinigte Vorschau. Sie meldete
+`reason="lidl_check_failed"` mit `retryable=true`. Da `--check` nur liest,
+wurde keine Nachbuchung angefordert. Im Daemon-Modus bleibt der Worker bei
+demselben vorübergehenden API-Fehler aktiv und versucht es nach einer Wartezeit
+erneut.
 
 ### Direkt von Docker Hub starten (ohne Klonen)
 
@@ -607,7 +789,6 @@ docker pull ava2016/lidl-connect-autorefill:latest
 
 docker run -d \
   --name lidl-connect-autorefill \
-  --restart unless-stopped \
   -e LIDL_USERNAME='01xxxxxxxxx' \
   -e LIDL_PASSWORD='DEIN_LIDL_KONTOPASSWORT' \
   -e LIDL_FAST_POLL_SAFETY_SECONDS=60 \
@@ -631,7 +812,6 @@ docker rm -f lidl-connect-autorefill
 
 docker run -d \
   --name lidl-connect-autorefill \
-  --restart unless-stopped \
   -e LIDL_USERNAME='01xxxxxxxxx' \
   -e LIDL_PASSWORD='DEIN_LIDL_KONTOPASSWORT' \
   -e LIDL_FAST_POLL_SAFETY_SECONDS=60 \
@@ -702,6 +882,56 @@ Anschließend dauerhaft im Hintergrund starten:
 docker compose up -d
 ```
 
+### Integration in eine Bereitstellung
+
+Mit `--check` kann die Bereitstellung den Zugang vor einer Aktivierung
+nichtschreibend prüfen. Der Befehl ist erst erfolgreich, wenn sich der
+Container angemeldet und mit seinem Token den `REFILLABLE_DATA`-Daten-Pool
+abgerufen hat:
+
+```sh
+docker compose run --rm autorefill --check
+```
+
+Der Befehl gibt ein maschinenlesbares Ereignis auf stdout aus. Ein dauerhaft
+laufender Dienst gibt dasselbe Bereitschaftsereignis nach seiner ersten
+erfolgreichen Quota-Abfrage aus. Das Präfix `LIDL_AUTOFILL_EVENT ` trennt diese
+Ereignisse von normalen Protokollzeilen. Das Ereignisschema ist über
+`schema_version` versioniert:
+
+```text
+LIDL_AUTOFILL_EVENT {"schema_version":1,"event":"readiness","status":"ready","authenticated":true,"quota_read":true}
+```
+
+Lehnt Lidl die Anmeldung ab, enthält das erste Ereignis
+`reason="credentials_rejected"` und `retryable=false`; der Prozess endet mit
+Exit-Code `20`. Wird die Anmeldung bei einer späteren Token-Erneuerung
+abgelehnt, gibt der Prozess ein `lifecycle`-Ereignis mit `status="stopped"`
+aus und endet ebenfalls mit Exit-Code `20`. Die Bereitstellung sollte diese
+Instanz beenden und den Benutzer zur erneuten Eingabe des Passworts auffordern.
+Andere Bereitschaftsfehler verwenden `reason="lidl_check_failed"`,
+`retryable=true` und im `--check`-Modus Exit-Code `21`; der Daemon versucht es
+bei solchen Fehlern erneut. Eine ungültige Konfiguration wird mit
+`reason="invalid_configuration"` und Exit-Code `2` gemeldet.
+
+Das Ereignis enthält weder Rufnummer noch Passwort, Zugriffstoken oder
+Quota-Werte. Der Worker hält das Passwort für Token-Erneuerungen im
+Arbeitsspeicher, schreibt es aber nicht auf die Festplatte. Der
+Bereitstellungsdienst darf das Passwort nicht speichern. Muss der Prozess oder
+Container neu erstellt werden, muss der Benutzer es erneut eingeben.
+Wird das Passwort geändert, stoppt der Worker, sobald Lidl eine erneute
+Anmeldung oder Token-Erneuerung ablehnt; ein bestehendes Token kann bis dahin
+gültig bleiben.
+
+Ein ausdrückliches Stoppen gibt ein `lifecycle`-Ereignis mit
+`reason="requested_stop"` aus. Eine abgelehnte Anmeldung und ein ausdrücklicher
+Stopp sind endgültige Worker-Zustände. Die Bereitstellung verwaltet Zahlung
+und Berechtigungszeitraum; bei einem Stopp oder einer abgelehnten Anmeldung
+wird der bezahlte Betrag weder anteilig erstattet noch verrechnet. Es darf
+keine automatische Container-Neustartregel konfiguriert werden: Der Daemon
+versucht vorübergehende API-Fehler selbst erneut, während eine abgelehnte
+Anmeldung den Worker beendet lassen muss.
+
 ### Zugangsdaten und Secrets
 
 Die Standardkonfiguration trennt die Zugangsdaten bewusst:
@@ -716,7 +946,10 @@ Die Passwortdatei ist einer normalen Umgebungsvariable vorzuziehen, weil sich
 Container-Umgebungen leicht über Diagnose- und Inspektionswerkzeuge anzeigen
 lassen. Ein lokales Compose-Secret ist kein externer Secret-Tresor, verringert
 aber das Risiko einer unbeabsichtigten Offenlegung durch Shell-Verlauf,
-Umgebungs-Dumps und Container-Metadaten.
+Umgebungs-Dumps und Container-Metadaten. Dieses selbst gehostete Beispiel hält
+die Quelldatei des Passworts auf dem Host vor. Ein Bereitstellungsdienst sollte
+das Passwort nicht in seiner Datenbank speichern und es nur für die Laufzeit
+der Worker-Instanz bereitstellen.
 
 Folgende Dateien und Verzeichnisse werden sowohl von Git als auch vom
 Docker-Build-Kontext ausgeschlossen:
@@ -751,8 +984,10 @@ password_file: /run/secrets/lidl_password
 refill_threshold_gb: 0.05
 near_empty_threshold_gb: 0.10
 
-poll_interval_seconds: 300
+poll_interval_seconds: 60
 near_empty_poll_interval_seconds: 30
+activity_poll_interval_seconds: 10
+activity_pulse_duration_seconds: 120
 fast_poll_safety_seconds: 60
 usage_rate_smoothing: 0.5
 verification_delay_seconds: 10
@@ -767,6 +1002,18 @@ Lidl erlaubt `CCS_92061` während der gesamten Laufzeit des aktiven
 1-GB-Daten-Pools, auch nachdem dieser null erreicht hat. Der Standardgrenzwert
 fordert die nächste Nachladung bei ungefähr 50 MB Restvolumen an, um eine
 Unterbrechung möglichst zu vermeiden.
+
+`poll_interval_seconds` bestimmt das Abfrageintervall bei ruhigem Daten-Pool.
+Nach jedem beobachteten Rückgang fragt der Worker mindestens
+`activity_pulse_duration_seconds` lang alle
+`activity_poll_interval_seconds` den Daten-Pool ab; weiterer Verbrauch
+verlängert die Abfragephase. Eine Warnung aus der Verbrauchsprognose aktiviert
+dieselbe schnellere Abfrage. Mit den Standardwerten wird bei Ruhe alle 60
+Sekunden und während einer Abfragephase alle 10 Sekunden geprüft. Ein Download
+kann erst erkannt werden, nachdem sich das gemeldete Datenvolumen geändert hat.
+Wenn einminütige Erkennungslücken zu lang sind, kann das Ruheintervall verkürzt
+werden. Häufigere Abfragen erzeugen mehr Anfragen an Lidls unveröffentlichte
+API.
 
 Das Konfigurationsformat ist bewusst auf eine flache YAML-Zuordnung mit
 einfachen Werten beschränkt.
@@ -868,7 +1115,6 @@ Die `compose.yaml` verweist auf das veröffentlichte Image:
 services:
   autorefill:
     image: ava2016/lidl-connect-autorefill:latest
-    restart: unless-stopped
     environment:
       LIDL_USERNAME: "${LIDL_USERNAME:?Set LIDL_USERNAME}"
       LOG_LEVEL: INFO

@@ -53,13 +53,36 @@ class DaemonTests(unittest.TestCase):
     def test_does_not_refill_above_threshold(self):
         client = FakeClient([{"left": 0.5, "max": 1}])
         daemon = RefillDaemon(config(), client, sleep=lambda _: None)
-        self.assertEqual(daemon.cycle(), 300)
+        self.assertEqual(daemon.cycle(), 60)
         self.assertEqual(client.refills, 0)
 
     def test_uses_fast_poll_near_empty(self):
         client = FakeClient([{"left": 0.075, "max": 1}])
         daemon = RefillDaemon(config(), client, sleep=lambda _: None)
         self.assertEqual(daemon.cycle(), 30)
+
+    def test_observed_usage_starts_and_expires_activity_pulse(self):
+        clock = FakeClock()
+        client = FakeClient([
+            {"left": 0.80, "max": 1},
+            {"left": 0.75, "max": 1},
+            {"left": 0.75, "max": 1},
+            {"left": 0.75, "max": 1},
+        ])
+        daemon = RefillDaemon(
+            config(),
+            client,
+            sleep=lambda _: None,
+            clock=clock,
+        )
+
+        self.assertEqual(daemon.cycle(), 60)
+        clock.now = 60
+        self.assertEqual(daemon.cycle(), 10)
+        clock.now = 179
+        self.assertEqual(daemon.cycle(), 10)
+        clock.now = 180
+        self.assertEqual(daemon.cycle(), 60)
 
     def test_usage_rate_enables_fast_poll_before_fixed_threshold(self):
         clock = FakeClock()
@@ -73,10 +96,10 @@ class DaemonTests(unittest.TestCase):
             sleep=lambda _: None,
             clock=clock,
         )
-        self.assertEqual(daemon.cycle(), 300)
-        clock.now = 300
+        self.assertEqual(daemon.cycle(), 60)
+        clock.now = 60
         with self.assertLogs("lidl-autorefill", level="INFO") as logs:
-            self.assertEqual(daemon.cycle(), 30)
+            self.assertEqual(daemon.cycle(), 10)
         output = "\n".join(logs.output)
         self.assertIn("Usage rate:", output)
         self.assertIn("Fast polling active", output)
@@ -87,7 +110,7 @@ class DaemonTests(unittest.TestCase):
             {"left": 1, "max": 1},
         ])
         daemon = RefillDaemon(config(), client, sleep=lambda _: None)
-        self.assertEqual(daemon.cycle(), 300)
+        self.assertEqual(daemon.cycle(), 60)
         self.assertEqual(client.refills, 1)
         self.assertEqual(daemon.failures, 0)
 
@@ -102,7 +125,7 @@ class DaemonTests(unittest.TestCase):
             client,
             sleep=lambda _: None,
         )
-        self.assertEqual(daemon.cycle(), 300)
+        self.assertEqual(daemon.cycle(), 60)
         self.assertEqual(client.refills, 1)
         self.assertEqual(daemon.failures, 0)
 
@@ -112,7 +135,7 @@ class DaemonTests(unittest.TestCase):
             {"left": 0, "max": 1},
         ])
         daemon = RefillDaemon(config(), client, sleep=lambda _: None)
-        self.assertEqual(daemon.cycle(), 300)
+        self.assertEqual(daemon.cycle(), 60)
         self.assertEqual(daemon.failures, 1)
 
     def test_dry_run_never_mutates(self):

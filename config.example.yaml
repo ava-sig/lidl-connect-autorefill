@@ -7,8 +7,11 @@ password_file: /run/secrets/lidl_password
 refill_threshold_gb: 0.05
 near_empty_threshold_gb: 0.10
 
-poll_interval_seconds: 300
+poll_interval_seconds: 60
 near_empty_poll_interval_seconds: 30
+# Any observed quota use starts 10-second polls for at least two minutes.
+activity_poll_interval_seconds: 10
+activity_pulse_duration_seconds: 120
 # Enter fast polling early enough to survive one normal poll plus this margin.
 fast_poll_safety_seconds: 60
 # 1.0 uses only the latest rate; lower values smooth short-lived spikes.

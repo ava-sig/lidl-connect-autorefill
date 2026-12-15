@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import logging
 import os
 import random
+import re
 import signal
 import ssl
 import sys
@@ -29,11 +31,16 @@ ENV_CONFIG_OVERRIDES = {
     "LIDL_FAST_POLL_SAFETY_SECONDS": "fast_poll_safety_seconds",
     "LIDL_USAGE_RATE_SMOOTHING": "usage_rate_smoothing",
 }
+EVENT_PREFIX = "LIDL_AUTOFILL_EVENT "
+EXIT_OK = 0
+EXIT_CONFIG_ERROR = 2
+EXIT_CREDENTIALS_REJECTED = 20
+EXIT_CHECK_FAILED = 21
 
 CONSUMPTIONS_QUERY = """query consumptions {
   consumptions {
     consumptionsForUnit {
-      consumed unit formattedUnit type description expirationDate left max
+      type left max
     }
   }
 }"""
@@ -55,21 +62,32 @@ class ConfigError(ValueError):
 
 class ApiError(RuntimeError):
     def __init__(self, status: int, body: str):
-        super().__init__(f"API returned HTTP {status}")
+        message = (
+            "Lidl Connect service unavailable (HTTP 503)"
+            if status == 503
+            else f"API returned HTTP {status}"
+        )
+        super().__init__(message)
         self.status = status
         self.body = body
+
+
+class CredentialsRejected(ApiError):
+    """The provider rejected the credentials or requires account action."""
 
 
 @dataclass(frozen=True)
 class Config:
     username: str
     password: str
-    poll_interval_seconds: int = 300
+    poll_interval_seconds: int = 60
     near_empty_poll_interval_seconds: int = 30
     near_empty_threshold_gb: float = 0.10
     refill_threshold_gb: float = 0.05
     fast_poll_safety_seconds: int = 60
     usage_rate_smoothing: float = 0.5
+    activity_poll_interval_seconds: int = 10
+    activity_pulse_duration_seconds: int = 120
     verification_delay_seconds: int = 10
     verification_attempts: int = 30
     refill_cooldown_seconds: int = 300
@@ -150,6 +168,14 @@ def load_config(path: str) -> Config:
         )
     if config.verification_attempts < 1:
         raise ConfigError("verification_attempts must be positive")
+    if config.activity_poll_interval_seconds < 1:
+        raise ConfigError("activity_poll_interval_seconds must be positive")
+    if config.activity_poll_interval_seconds >= config.poll_interval_seconds:
+        raise ConfigError(
+            "activity_poll_interval_seconds must be less than poll_interval_seconds"
+        )
+    if config.activity_pulse_duration_seconds < 1:
+        raise ConfigError("activity_pulse_duration_seconds must be positive")
     if config.fast_poll_safety_seconds < 0:
         raise ConfigError("fast_poll_safety_seconds cannot be negative")
     if not 0 < config.usage_rate_smoothing <= 1:
@@ -206,10 +232,15 @@ class LidlClient:
     def _post(
         self, path: str, payload: dict[str, Any], authenticated: bool = True
     ) -> tuple[int, dict[str, Any]]:
+        if path not in {"/token", "/graphql"}:
+            raise ValueError("Lidl API path is not in the worker allowlist")
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "lidl-connect-autorefill/1.0",
+            "User-Agent": (
+                "lidl-connect-autorefill/1.0 "
+                "(+https://lidl-connect-autorefill.de)"
+            ),
         }
         if authenticated:
             self.ensure_token()
@@ -227,16 +258,19 @@ class LidlClient:
                 context=self.ssl_context,
             ) as response:
                 body = response.read().decode("utf-8")
-                return response.status, json.loads(body)
+                content_type = response.headers.get("Content-Type", "unknown")
+                return response.status, _parse_api_response(
+                    response.status, path, content_type, body
+                )
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            try:
-                parsed = json.loads(body)
-            except json.JSONDecodeError:
-                parsed = {"raw_error": body[:500]}
-            return exc.code, parsed
+            content_type = exc.headers.get("Content-Type", "unknown")
+            return exc.code, _parse_api_response(
+                exc.code, path, content_type, body
+            )
         except (urllib.error.URLError, TimeoutError) as exc:
             raise ApiError(0, str(exc)) from exc
+
 
     def login(self) -> None:
         status, body = self._post(
@@ -252,8 +286,17 @@ class LidlClient:
             },
             authenticated=False,
         )
+        if not isinstance(body, dict):
+            raise ApiError(
+                status,
+                "Lidl Connect token endpoint returned a non-object response",
+            )
         token = body.get("access_token")
         if status != 200 or not isinstance(token, str):
+            if status in {400, 401, 403}:
+                raise CredentialsRejected(
+                    status, "Lidl Connect rejected authentication"
+                )
             raise ApiError(status, _safe_error(body))
         expires_in = int(body.get("expires_in", 3600))
         self.token = token
@@ -268,6 +311,22 @@ class LidlClient:
     def graphql(
         self, operation_name: str, query: str, variables: dict[str, Any]
     ) -> tuple[int, dict[str, Any]]:
+        if operation_name == "consumptions":
+            expected_query = CONSUMPTIONS_QUERY
+            expected_variables: dict[str, Any] = {}
+        elif operation_name == "bookTariffOptionsDirect":
+            expected_query = REFILL_MUTATION
+            expected_variables = {
+                "bookTariffoptionsDirectInput": {
+                    "bookTariffoptions": [
+                        {"tariffoptionId": REFILL_OPTION_ID}
+                    ]
+                }
+            }
+        else:
+            raise ValueError("GraphQL operation is not in the worker allowlist")
+        if query != expected_query or variables != expected_variables:
+            raise ValueError("GraphQL request is not in the worker allowlist")
         status, body = self._post(
             "/graphql",
             {
@@ -311,6 +370,67 @@ class LidlClient:
         )
 
 
+def _safe_response_preview(value: str) -> str:
+    """Make a short, best-effort redacted preview for temporary diagnostics."""
+    preview = re.sub(
+        r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", value
+    )
+    preview = re.sub(r"(?s)<[^>]+>", " ", preview)
+    preview = html.unescape(preview)
+    preview = re.sub(r"\s+", " ", preview).strip()
+    preview = re.sub(
+        r"(?i)([\"']?\b(?:password|passwort|token|access[_ -]?token|authorization|cookie|secret)\b[\"']?\s*[:=]\s*[\"']?)[^\s,;<>\"']+",
+        r"\1[redacted]",
+        preview,
+    )
+    preview = re.sub(
+        r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [redacted]", preview
+    )
+    preview = re.sub(
+        r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+        "[email]",
+        preview,
+    )
+    preview = re.sub(
+        r"(?<!\w)(?:\+?49|0)(?:[\s()./-]*\d){7,14}(?!\w)",
+        "[phone]",
+        preview,
+    )
+    preview = re.sub(r"\b[A-Za-z0-9_-]{40,}\b", "[long-value]", preview)
+    return preview[:400]
+
+
+def _parse_api_response(
+    status: int, path: str, content_type: str, raw_body: str
+) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw_body)
+    except json.JSONDecodeError:
+        response_type = "non-JSON"
+        preview_source = raw_body
+    else:
+        if isinstance(parsed, dict):
+            return parsed
+        response_type = type(parsed).__name__
+        preview_source = parsed if isinstance(parsed, str) else raw_body
+
+    LOG.warning(
+        "Lidl API returned a %s response body (HTTP %d, endpoint=%s, "
+        "content-type=%r, length=%d chars)",
+        response_type,
+        status,
+        path,
+        content_type,
+        len(raw_body),
+    )
+    if LOG.isEnabledFor(logging.DEBUG):
+        LOG.debug(
+            "Sanitized Lidl response preview: %r",
+            _safe_response_preview(preview_source),
+        )
+    return {"raw_error": f"{response_type} response body"}
+
+
 def _safe_error(body: Any) -> str:
     """Return useful error metadata without dumping secrets or personal data."""
     if not isinstance(body, dict):
@@ -343,6 +463,41 @@ def _is_known_refill_response(status: int, body: Any) -> bool:
     )
 
 
+def _emit_event(event: dict[str, Any]) -> None:
+    """Write the stable, machine-readable integration event to stdout."""
+    versioned = {"schema_version": 1, **event}
+    print(
+        EVENT_PREFIX + json.dumps(versioned, separators=(",", ":")),
+        flush=True,
+    )
+
+
+def _readiness_event(
+    status: str,
+    *,
+    reason: str | None = None,
+    retryable: bool | None = None,
+) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "event": "readiness",
+        "status": status,
+    }
+    if status == "ready":
+        event.update(authenticated=True, quota_read=True)
+    if reason is not None:
+        event["reason"] = reason
+    if retryable is not None:
+        event["retryable"] = retryable
+    return event
+
+
+def check_readiness(client: LidlClient) -> None:
+    """Authenticate and fetch the refillable quota without requesting a refill."""
+    bucket = client.refillable_bucket()
+    float(bucket["left"])
+    float(bucket["max"])
+
+
 class RefillDaemon:
     def __init__(
         self,
@@ -359,10 +514,14 @@ class RefillDaemon:
         self.sleep = sleep
         self.clock = clock
         self.stopping = False
+        self.stop_reason = "requested_stop"
         self.next_refill_allowed_at = 0.0
         self.failures = 0
         self.last_usage_observation: tuple[float, float] | None = None
         self.usage_rate_gb_per_second: float | None = None
+        self.activity_pulse_until = 0.0
+        self.readiness_status: str | None = None
+        self.has_been_ready = False
 
     def stop(self, *_: Any) -> None:
         self.stopping = True
@@ -383,6 +542,16 @@ class RefillDaemon:
             self.usage_rate_gb_per_second = None
             LOG.info("Refill bucket increased; usage-rate estimate reset")
             return
+        if consumed > 0:
+            pulse_was_active = now < self.activity_pulse_until
+            self.activity_pulse_until = now + self.config.activity_pulse_duration_seconds
+            if not pulse_was_active:
+                LOG.info(
+                    "Quota use detected; entering %d-second polling pulses for "
+                    "at least %d seconds",
+                    self.config.activity_poll_interval_seconds,
+                    self.config.activity_pulse_duration_seconds,
+                )
         instantaneous = consumed / elapsed
         alpha = self.config.usage_rate_smoothing
         if self.usage_rate_gb_per_second is None:
@@ -421,6 +590,10 @@ class RefillDaemon:
         maximum = float(before["max"])
         LOG.info("Refill bucket: %.3f GB left of %.3f GB", left, maximum)
         self._observe_usage(left)
+        if self.readiness_status != "ready":
+            _emit_event(_readiness_event("ready"))
+            self.readiness_status = "ready"
+            self.has_been_ready = True
 
         if left > self.config.refill_threshold_gb:
             self.failures = 0
@@ -432,7 +605,17 @@ class RefillDaemon:
                     left,
                     fast_poll_threshold,
                 )
+                if (
+                    self.clock() < self.activity_pulse_until
+                    or fast_poll_threshold > self.config.near_empty_threshold_gb
+                ):
+                    return min(
+                        self.config.near_empty_poll_interval_seconds,
+                        self.config.activity_poll_interval_seconds,
+                    )
                 return self.config.near_empty_poll_interval_seconds
+            if self.clock() < self.activity_pulse_until:
+                return self.config.activity_poll_interval_seconds
             return (
                 self.config.near_empty_poll_interval_seconds
                 if left <= self.config.near_empty_threshold_gb
@@ -450,7 +633,19 @@ class RefillDaemon:
             return self.config.near_empty_poll_interval_seconds
 
         LOG.warning("Bucket is below the refill threshold; requesting a 1 GB refill")
-        status, body = self.client.request_refill()
+        try:
+            status, body = self.client.request_refill()
+        except CredentialsRejected:
+            raise
+        except ApiError as exc:
+            # A dropped response does not tell us whether Lidl accepted the
+            # mutation. Check the quota before considering another attempt.
+            status, body = exc.status, {}
+            LOG.warning(
+                "Refill request did not return a response (HTTP %d); "
+                "verifying actual quota",
+                status,
+            )
         if _is_known_refill_response(status, body):
             LOG.warning(
                 "Lidl returned the known generic HTTP 500 customer-service "
@@ -479,8 +674,10 @@ class RefillDaemon:
                 continue
             if new_left > left:
                 LOG.info(
-                    "Refill verified after %d check(s): quota increased to %.3f GB",
+                    "Quota increase observed after refill attempt at check %d/%d: "
+                    "%.3f GB; worker cannot attribute its source",
                     attempt,
+                    self.config.verification_attempts,
                     new_left,
                 )
                 self.failures = 0
@@ -499,28 +696,62 @@ class RefillDaemon:
         )
         self.next_refill_allowed_at = self.clock() + backoff
         LOG.error(
-            "Refill was not verified; next attempt allowed in approximately %d seconds",
+            "No quota increase observed after refill attempt; next attempt "
+            "allowed in approximately %d seconds",
             backoff,
         )
         return min(backoff, self.config.poll_interval_seconds)
 
-    def run(self, once: bool = False) -> None:
+    def run(self, once: bool = False) -> int:
         while not self.stopping:
+            cycle_failed = False
             try:
                 delay = self.cycle()
+            except CredentialsRejected:
+                LOG.error("Lidl Connect rejected authentication; stopping worker")
+                if self.has_been_ready:
+                    _emit_event({
+                        "event": "lifecycle",
+                        "status": "stopped",
+                        "reason": "credentials_rejected",
+                        "retryable": False,
+                    })
+                else:
+                    _emit_event(_readiness_event(
+                        "failed",
+                        reason="credentials_rejected",
+                        retryable=False,
+                    ))
+                    self.readiness_status = "failed"
+                return EXIT_CREDENTIALS_REJECTED
             except (ApiError, KeyError, TypeError, ValueError) as exc:
                 self.failures += 1
+                cycle_failed = True
+                if not self.has_been_ready and self.readiness_status != "failed":
+                    _emit_event(_readiness_event(
+                        "failed",
+                        reason="lidl_check_failed",
+                        retryable=True,
+                    ))
+                    self.readiness_status = "failed"
                 delay = min(
                     self.config.max_backoff_seconds,
                     30 * (2 ** min(self.failures - 1, 6)),
                 )
                 LOG.error("Check failed: %s; retrying in approximately %d seconds", exc, delay)
             if once:
-                return
+                return EXIT_CHECK_FAILED if cycle_failed else EXIT_OK
             jittered = delay * random.uniform(0.9, 1.1)
             end = self.clock() + jittered
             while not self.stopping and self.clock() < end:
                 self.sleep(min(1, end - self.clock()))
+        _emit_event({
+            "event": "lifecycle",
+            "status": "stopped",
+            "reason": self.stop_reason,
+            "retryable": False,
+        })
+        return EXIT_OK
 
 
 def main() -> int:
@@ -528,6 +759,11 @@ def main() -> int:
     parser.add_argument("--config", default="/config/config.yaml")
     parser.add_argument("--once", action="store_true", help="perform one check and exit")
     parser.add_argument("--dry-run", action="store_true", help="never request a refill")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="authenticate and read the refillable quota without requesting a refill",
+    )
     args = parser.parse_args()
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -537,12 +773,36 @@ def main() -> int:
         config = load_config(args.config)
     except ConfigError as exc:
         LOG.error("%s", exc)
-        return 2
-    daemon = RefillDaemon(config, LidlClient(config), dry_run=args.dry_run)
+        _emit_event(_readiness_event(
+            "failed",
+            reason="invalid_configuration",
+            retryable=False,
+        ))
+        return EXIT_CONFIG_ERROR
+    client = LidlClient(config)
+    if args.check:
+        try:
+            check_readiness(client)
+        except CredentialsRejected:
+            _emit_event(_readiness_event(
+                "failed",
+                reason="credentials_rejected",
+                retryable=False,
+            ))
+            return EXIT_CREDENTIALS_REJECTED
+        except (ApiError, KeyError, TypeError, ValueError):
+            _emit_event(_readiness_event(
+                "failed",
+                reason="lidl_check_failed",
+                retryable=True,
+            ))
+            return EXIT_CHECK_FAILED
+        _emit_event(_readiness_event("ready"))
+        return EXIT_OK
+    daemon = RefillDaemon(config, client, dry_run=args.dry_run)
     signal.signal(signal.SIGTERM, daemon.stop)
     signal.signal(signal.SIGINT, daemon.stop)
-    daemon.run(once=args.once)
-    return 0
+    return daemon.run(once=args.once)
 
 
 if __name__ == "__main__":

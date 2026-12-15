@@ -2,7 +2,6 @@ services:
   autorefill:
     image: ava2016/lidl-connect-autorefill:latest
     build: .
-    restart: unless-stopped
     environment:
       LIDL_USERNAME: "${LIDL_USERNAME:?Set LIDL_USERNAME}"
       LOG_LEVEL: INFO
