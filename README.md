@@ -92,6 +92,9 @@ rate and logs it in MB/min together with the estimated time remaining. Any
 observed decrease in quota starts a polling pulse every 10 seconds for at least
 two minutes after the latest observed use; further decreases extend the pulse.
 This detects activity sooner and gives the rate estimate more frequent samples.
+When quota rises after a refill or provider correction, the worker clears both
+the previous rate estimate and the active pulse so the new bucket starts with a
+fresh observation window.
 The daemon also projects whether the bucket can survive one normal polling
 interval plus a configurable safety window. If that projection is risky, it
 uses the 10-second interval even if no activity pulse is active. When no recent
@@ -317,6 +320,11 @@ readiness failures use `reason="lidl_check_failed"`,
 retrying those failures. Invalid configuration emits
 `reason="invalid_configuration"` and exits with code `2`.
 
+In `--once` mode, a completed refill cycle exits with code `21` if the worker
+does not observe a quota increase during verification. A successful read or
+verified recovery exits with code `0`; credential rejection still exits with
+code `20`.
+
 The event contains no phone number, password, access token, or quota values.
 The worker keeps the password in process memory for token refreshes but does
 not write it to disk. The provisioning service must not retain the password;
@@ -419,6 +427,16 @@ same values can be overridden without YAML:
 -e LIDL_FAST_POLL_SAFETY_SECONDS=120
 -e LIDL_USAGE_RATE_SMOOTHING=0.5
 ```
+
+Polling intervals, pulse duration, verification delay and attempt count,
+refill cooldown, backoff limit, and request timeout must be positive integers.
+The fast-poll safety margin and token-refresh margin may be zero but not
+negative. The near-empty polling interval cannot exceed the normal interval,
+and the activity pulse interval must be shorter than the normal interval.
+Thresholds must be finite, the refill threshold cannot be negative, the
+near-empty threshold must be at least as large, and smoothing must be in
+`(0, 1]`. Invalid settings emit `reason="invalid_configuration"` and exit with
+code `2` before the worker starts.
 
 ## Logs and privacy
 
@@ -680,6 +698,10 @@ Zeitfenster nutzt der Dienst ebenfalls die zehnsekündige Abfrage, auch ohne
 aktive Abfragephase. Wenn weder Verbrauch noch ein risikoreicher Verlauf
 beobachtet wird, kehrt er zum einminütigen Intervall zurück. Der feste
 Grenzwert für fast leere Pools aktiviert weiterhin die 30-Sekunden-Abfrage.
+Steigt das Datenvolumen nach einer Nachladung oder einer Providerkorrektur,
+löscht der Worker die vorherige Verbrauchsschätzung und beendet die aktive
+Abfragephase. Der neue Daten-Pool beginnt dadurch mit einem frischen
+Beobachtungszeitraum.
 
 Eine Abfragephase reagiert auf einen Rückgang, sobald Lidl ihn in der Antwort
 meldet; sie kann einen noch nicht beobachteten Download nicht vorhersagen. Das
@@ -914,6 +936,11 @@ Andere Bereitschaftsfehler verwenden `reason="lidl_check_failed"`,
 bei solchen Fehlern erneut. Eine ungültige Konfiguration wird mit
 `reason="invalid_configuration"` und Exit-Code `2` gemeldet.
 
+Im `--once`-Modus endet ein abgeschlossener Nachladeversuch mit Exit-Code `21`,
+wenn der Worker während der Überprüfung keinen Anstieg des Datenvolumens
+feststellt. Eine erfolgreiche Abfrage oder bestätigte Erholung endet mit
+Exit-Code `0`; bei abgelehnten Zugangsdaten gilt weiterhin Exit-Code `20`.
+
 Das Ereignis enthält weder Rufnummer noch Passwort, Zugriffstoken oder
 Quota-Werte. Der Worker hält das Passwort für Token-Erneuerungen im
 Arbeitsspeicher, schreibt es aber nicht auf die Festplatte. Der
@@ -1029,6 +1056,17 @@ dämpfen kurzfristige Spitzen. Beide Werte lassen sich auch ohne YAML
 -e LIDL_FAST_POLL_SAFETY_SECONDS=120
 -e LIDL_USAGE_RATE_SMOOTHING=0.5
 ```
+
+Abfrageintervalle, Dauer der Abfragephase, Überprüfungsverzögerung und Anzahl
+der Versuche, Abkühlzeit, maximale Backoff-Zeit und Anfrage-Timeout müssen
+positive Ganzzahlen sein. Der Sicherheitspuffer und der Token-Erneuerungspuffer
+dürfen null, aber nicht negativ sein. Das Intervall für fast leere Pools darf
+nicht größer als das normale Intervall sein; das Aktivitätsintervall muss
+kürzer als das normale Intervall sein. Grenzwerte müssen endlich sein, der
+Nachladegrenzwert darf nicht negativ und der Grenzwert für fast leere Pools
+nicht kleiner sein. Die Glättung muss in `(0, 1]` liegen. Ungültige Werte
+erzeugen `reason="invalid_configuration"` und Exit-Code `2`, bevor der Worker
+startet.
 
 ### Protokolle und Datenschutz
 

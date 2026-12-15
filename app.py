@@ -7,6 +7,7 @@ import argparse
 import html
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -158,8 +159,46 @@ def load_config(path: str) -> Config:
     except TypeError as exc:
         raise ConfigError(f"Invalid configuration value: {exc}") from exc
 
+    integer_settings = (
+        "poll_interval_seconds",
+        "near_empty_poll_interval_seconds",
+        "fast_poll_safety_seconds",
+        "activity_poll_interval_seconds",
+        "activity_pulse_duration_seconds",
+        "verification_delay_seconds",
+        "verification_attempts",
+        "refill_cooldown_seconds",
+        "max_backoff_seconds",
+        "token_refresh_margin_seconds",
+        "request_timeout_seconds",
+    )
+    for name in integer_settings:
+        value = getattr(config, name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(f"{name} must be an integer")
+
+    numeric_settings = (
+        "refill_threshold_gb",
+        "near_empty_threshold_gb",
+        "usage_rate_smoothing",
+    )
+    for name in numeric_settings:
+        value = getattr(config, name)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or (isinstance(value, float) and not math.isfinite(value))
+        ):
+            raise ConfigError(f"{name} must be a finite number")
+
     if config.poll_interval_seconds < 1:
         raise ConfigError("poll_interval_seconds must be positive")
+    if config.near_empty_poll_interval_seconds < 1:
+        raise ConfigError("near_empty_poll_interval_seconds must be positive")
+    if config.near_empty_poll_interval_seconds > config.poll_interval_seconds:
+        raise ConfigError(
+            "near_empty_poll_interval_seconds must not exceed poll_interval_seconds"
+        )
     if config.refill_threshold_gb < 0:
         raise ConfigError("refill_threshold_gb cannot be negative")
     if config.near_empty_threshold_gb < config.refill_threshold_gb:
@@ -168,6 +207,8 @@ def load_config(path: str) -> Config:
         )
     if config.verification_attempts < 1:
         raise ConfigError("verification_attempts must be positive")
+    if config.verification_delay_seconds < 1:
+        raise ConfigError("verification_delay_seconds must be positive")
     if config.activity_poll_interval_seconds < 1:
         raise ConfigError("activity_poll_interval_seconds must be positive")
     if config.activity_poll_interval_seconds >= config.poll_interval_seconds:
@@ -178,6 +219,14 @@ def load_config(path: str) -> Config:
         raise ConfigError("activity_pulse_duration_seconds must be positive")
     if config.fast_poll_safety_seconds < 0:
         raise ConfigError("fast_poll_safety_seconds cannot be negative")
+    if config.refill_cooldown_seconds < 1:
+        raise ConfigError("refill_cooldown_seconds must be positive")
+    if config.max_backoff_seconds < 1:
+        raise ConfigError("max_backoff_seconds must be positive")
+    if config.token_refresh_margin_seconds < 0:
+        raise ConfigError("token_refresh_margin_seconds cannot be negative")
+    if config.request_timeout_seconds < 1:
+        raise ConfigError("request_timeout_seconds must be positive")
     if not 0 < config.usage_rate_smoothing <= 1:
         raise ConfigError("usage_rate_smoothing must be greater than 0 and at most 1")
     return config
@@ -517,6 +566,7 @@ class RefillDaemon:
         self.stop_reason = "requested_stop"
         self.next_refill_allowed_at = 0.0
         self.failures = 0
+        self.last_cycle_failed = False
         self.last_usage_observation: tuple[float, float] | None = None
         self.usage_rate_gb_per_second: float | None = None
         self.activity_pulse_until = 0.0
@@ -540,7 +590,10 @@ class RefillDaemon:
         if consumed < 0:
             # A refill or backend correction started a new bucket.
             self.usage_rate_gb_per_second = None
-            LOG.info("Refill bucket increased; usage-rate estimate reset")
+            self.activity_pulse_until = 0.0
+            LOG.info(
+                "Refill bucket increased; usage-rate estimate and activity pulse reset"
+            )
             return
         if consumed > 0:
             pulse_was_active = now < self.activity_pulse_until
@@ -585,6 +638,7 @@ class RefillDaemon:
         return max(self.config.near_empty_threshold_gb, projected)
 
     def cycle(self) -> int:
+        self.last_cycle_failed = False
         before = self.client.refillable_bucket()
         left = float(before["left"])
         maximum = float(before["max"])
@@ -695,6 +749,7 @@ class RefillDaemon:
             self.config.refill_cooldown_seconds * (2 ** (self.failures - 1)),
         )
         self.next_refill_allowed_at = self.clock() + backoff
+        self.last_cycle_failed = True
         LOG.error(
             "No quota increase observed after refill attempt; next attempt "
             "allowed in approximately %d seconds",
@@ -707,6 +762,7 @@ class RefillDaemon:
             cycle_failed = False
             try:
                 delay = self.cycle()
+                cycle_failed = self.last_cycle_failed
             except CredentialsRejected:
                 LOG.error("Lidl Connect rejected authentication; stopping worker")
                 if self.has_been_ready:

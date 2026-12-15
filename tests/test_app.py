@@ -5,8 +5,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app import (
+    ApiError,
     Config,
     ConfigError,
+    CredentialsRejected,
+    EXIT_CHECK_FAILED,
+    EXIT_CREDENTIALS_REJECTED,
     KNOWN_REFILL_ERROR_TEXT,
     RefillDaemon,
     _is_known_refill_response,
@@ -84,6 +88,29 @@ class DaemonTests(unittest.TestCase):
         clock.now = 180
         self.assertEqual(daemon.cycle(), 60)
 
+    def test_quota_increase_resets_rate_and_activity_pulse(self):
+        clock = FakeClock()
+        client = FakeClient([
+            {"left": 0.80, "max": 1},
+            {"left": 0.75, "max": 1},
+            {"left": 0.90, "max": 1},
+        ])
+        daemon = RefillDaemon(
+            config(),
+            client,
+            sleep=lambda _: None,
+            clock=clock,
+        )
+
+        self.assertEqual(daemon.cycle(), 60)
+        clock.now = 60
+        self.assertEqual(daemon.cycle(), 10)
+        self.assertGreater(daemon.activity_pulse_until, clock.now)
+        clock.now = 70
+        self.assertEqual(daemon.cycle(), 60)
+        self.assertIsNone(daemon.usage_rate_gb_per_second)
+        self.assertEqual(daemon.activity_pulse_until, 0.0)
+
     def test_usage_rate_enables_fast_poll_before_fixed_threshold(self):
         clock = FakeClock()
         client = FakeClient([
@@ -138,6 +165,76 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(daemon.cycle(), 60)
         self.assertEqual(daemon.failures, 1)
 
+    def test_once_returns_failure_when_refill_is_unverified(self):
+        client = FakeClient([
+            {"left": 0, "max": 1},
+            {"left": 0, "max": 1},
+        ])
+        daemon = RefillDaemon(config(), client, sleep=lambda _: None)
+
+        with patch("app._emit_event"):
+            self.assertEqual(daemon.run(once=True), EXIT_CHECK_FAILED)
+
+    def test_once_returns_success_when_refill_is_verified(self):
+        client = FakeClient([
+            {"left": 0, "max": 1},
+            {"left": 1, "max": 1},
+        ])
+        daemon = RefillDaemon(config(), client, sleep=lambda _: None)
+
+        with patch("app._emit_event"):
+            self.assertEqual(daemon.run(once=True), 0)
+
+    def test_credentials_rejection_after_readiness_emits_terminal_event(self):
+        class RefreshRejectingClient:
+            calls = 0
+
+            def refillable_bucket(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"left": 0.5, "max": 1}
+                raise CredentialsRejected(401, "rejected")
+
+        client = RefreshRejectingClient()
+        daemon = RefillDaemon(config(), client, sleep=lambda _: None)
+        daemon.cycle()
+
+        with patch("app._emit_event") as emit_event:
+            self.assertEqual(daemon.run(once=True), EXIT_CREDENTIALS_REJECTED)
+        self.assertEqual(emit_event.call_args.args[0]["event"], "lifecycle")
+        self.assertEqual(emit_event.call_args.args[0]["reason"], "credentials_rejected")
+        self.assertFalse(emit_event.call_args.args[0]["retryable"])
+
+    def test_temporary_503_recovers_and_worker_becomes_ready(self):
+        class RecoveringClient:
+            calls = 0
+
+            def refillable_bucket(self):
+                self.calls += 1
+                if self.calls == 1:
+                    raise ApiError(503, "Maintenance")
+                return {"left": 0.5, "max": 1}
+
+        clock = FakeClock()
+        client = RecoveringClient()
+        daemon_holder = {}
+
+        def sleep(seconds):
+            clock.now += seconds
+            if client.calls >= 2:
+                daemon_holder["daemon"].stop()
+
+        daemon = RefillDaemon(config(), client, sleep=sleep, clock=clock)
+        daemon_holder["daemon"] = daemon
+        with patch("app._emit_event") as emit_event:
+            self.assertEqual(daemon.run(), 0)
+
+        events = [call.args[0] for call in emit_event.call_args_list]
+        self.assertEqual(events[0]["reason"], "lidl_check_failed")
+        self.assertTrue(events[0]["retryable"])
+        self.assertEqual(events[1]["status"], "ready")
+        self.assertEqual(events[2]["status"], "stopped")
+
     def test_dry_run_never_mutates(self):
         client = FakeClient([{"left": 0, "max": 1}])
         daemon = RefillDaemon(config(), client, dry_run=True, sleep=lambda _: None)
@@ -146,6 +243,35 @@ class DaemonTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_rejects_invalid_timing_and_numeric_configuration(self):
+        invalid_settings = (
+            ("poll_interval_seconds", "0"),
+            ("poll_interval_seconds", "1.5"),
+            ("near_empty_poll_interval_seconds", "0"),
+            ("near_empty_poll_interval_seconds", "61"),
+            ("activity_poll_interval_seconds", "60"),
+            ("activity_pulse_duration_seconds", "0"),
+            ("verification_delay_seconds", "0"),
+            ("verification_attempts", "0"),
+            ("refill_cooldown_seconds", "0"),
+            ("max_backoff_seconds", "0"),
+            ("token_refresh_margin_seconds", "-1"),
+            ("request_timeout_seconds", "0"),
+            ("fast_poll_safety_seconds", "-1"),
+            ("refill_threshold_gb", "nan"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Path(directory) / "config.yaml"
+            for name, value in invalid_settings:
+                with self.subTest(name=name, value=value):
+                    cfg.write_text(
+                        "username: 015551234567\npassword: secret\n"
+                        f"{name}: {value}\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_config(str(cfg))
+
     def test_environment_overrides_rate_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg = Path(directory) / "config.yaml"
