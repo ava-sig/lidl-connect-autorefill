@@ -639,6 +639,13 @@ class RefillDaemon:
         rate = self.usage_rate_gb_per_second
         if rate > 0:
             mb_per_minute = rate * 60 * 1000
+            if mb_per_minute < 0.05:
+                self.usage_rate_gb_per_second = 0.0
+                LOG.info(
+                    "Usage rate: 0.0 MB/min; remaining time omitted below "
+                    "reportable precision"
+                )
+                return
             minutes_remaining = left / rate / 60
             LOG.info(
                 "Usage rate: %.1f MB/min (smoothed); estimated %.1f minutes remaining",
@@ -646,7 +653,10 @@ class RefillDaemon:
                 minutes_remaining,
             )
         else:
-            LOG.info("Usage rate: 0.0 MB/min during the latest observation window")
+            LOG.info(
+                "Usage rate: 0.0 MB/min; remaining time omitted below "
+                "reportable precision"
+            )
 
     def _fast_poll_threshold(self) -> float:
         rate = self.usage_rate_gb_per_second
@@ -674,12 +684,20 @@ class RefillDaemon:
             self.failures = 0
             fast_poll_threshold = self._fast_poll_threshold()
             if left <= fast_poll_threshold:
-                LOG.info(
-                    "Fast polling active: %.3f GB left is within the "
-                    "rate-adjusted %.3f GB threshold",
-                    left,
-                    fast_poll_threshold,
-                )
+                if fast_poll_threshold > self.config.near_empty_threshold_gb:
+                    LOG.info(
+                        "Fast polling active: %.3f GB left is within the "
+                        "rate-adjusted %.3f GB threshold",
+                        left,
+                        fast_poll_threshold,
+                    )
+                else:
+                    LOG.info(
+                        "Fast polling active: %.3f GB left is within the "
+                        "fixed near-empty threshold of %.3f GB",
+                        left,
+                        fast_poll_threshold,
+                    )
                 if (
                     self.clock() < self.activity_pulse_until
                     or fast_poll_threshold > self.config.near_empty_threshold_gb
@@ -822,8 +840,11 @@ class RefillDaemon:
                 return EXIT_CHECK_FAILED if cycle_failed else EXIT_OK
             jittered = delay * random.uniform(0.9, 1.1)
             end = self.clock() + jittered
-            while not self.stopping and self.clock() < end:
-                self.sleep(min(1, end - self.clock()))
+            while not self.stopping:
+                remaining = end - self.clock()
+                if remaining <= 0:
+                    break
+                self.sleep(min(1.0, remaining))
         _emit_event({
             "event": "lifecycle",
             "status": "stopped",

@@ -83,7 +83,25 @@ class DaemonTests(unittest.TestCase):
     def test_uses_fast_poll_near_empty(self):
         client = FakeClient([{"left": 0.075, "max": 1}])
         daemon = RefillDaemon(config(), client, sleep=lambda _: None)
-        self.assertEqual(daemon.cycle(), 30)
+        with self.assertLogs("lidl-autorefill", level="INFO") as logs:
+            self.assertEqual(daemon.cycle(), 30)
+        self.assertIn("fixed near-empty threshold", "\n".join(logs.output))
+
+    def test_subresolution_usage_rate_omits_remaining_time_estimate(self):
+        clock = FakeClock()
+        daemon = RefillDaemon(config(), FakeClient([]), clock=clock)
+        daemon.last_usage_observation = (0, 0.5)
+        daemon.usage_rate_gb_per_second = 1e-12
+        clock.now = 60
+
+        with self.assertLogs("lidl-autorefill", level="INFO") as logs:
+            daemon._observe_usage(0.5)
+
+        output = "\n".join(logs.output)
+        self.assertIn("0.0 MB/min", output)
+        self.assertIn("omitted below reportable precision", output)
+        self.assertNotIn("estimated", output)
+        self.assertEqual(daemon.usage_rate_gb_per_second, 0.0)
 
     def test_observed_usage_starts_and_expires_activity_pulse(self):
         clock = FakeClock()
@@ -281,6 +299,35 @@ class DaemonTests(unittest.TestCase):
         self.assertTrue(events[0]["retryable"])
         self.assertEqual(events[1]["status"], "ready")
         self.assertEqual(events[2]["status"], "stopped")
+
+    def test_wait_loop_does_not_sleep_after_deadline_race(self):
+        class JumpingClock:
+            def __init__(self):
+                self.values = iter((0, 0, 0, 1, 61))
+
+            def __call__(self):
+                return next(self.values)
+
+        client = FakeClient([{"left": 0.5, "max": 1}])
+        daemon_holder = {}
+        sleeps = []
+
+        def sleep(seconds):
+            self.assertGreaterEqual(seconds, 0)
+            sleeps.append(seconds)
+            daemon_holder["daemon"].stop()
+
+        daemon = RefillDaemon(
+            config(),
+            client,
+            sleep=sleep,
+            clock=JumpingClock(),
+        )
+        daemon_holder["daemon"] = daemon
+
+        with patch("app._emit_event"), patch("app.random.uniform", return_value=1.0):
+            self.assertEqual(daemon.run(), 0)
+        self.assertEqual(sleeps, [1.0])
 
     def test_dry_run_never_mutates(self):
         client = FakeClient([{"left": 0, "max": 1}])

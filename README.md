@@ -92,6 +92,8 @@ rate and logs it in MB/min together with the estimated time remaining. Any
 observed decrease in quota starts a polling pulse every 10 seconds for at least
 two minutes after the latest observed use; further decreases extend the pulse.
 This detects activity sooner and gives the rate estimate more frequent samples.
+When a measured rate rounds to 0.0 MB/min, the worker omits the remaining-time
+estimate instead of logging an unhelpfully large value.
 When quota rises after a refill or provider correction, the worker clears both
 the previous rate estimate and the active pulse so the new bucket starts with a
 fresh observation window.
@@ -691,7 +693,9 @@ Verbrauchsrate. Er protokolliert sie in MB/min zusammen mit der geschätzten
 Restlaufzeit. Jeder beobachtete Rückgang des Datenvolumens startet eine
 Abfragephase im Abstand von zehn Sekunden, die mindestens zwei Minuten nach dem
 letzten beobachteten Verbrauch andauert. Weitere Rückgänge verlängern diese
-Phase und liefern der Verbrauchsschätzung häufigere Messwerte. Zusätzlich wird
+Phase und liefern der Verbrauchsschätzung häufigere Messwerte. Rundet die Rate
+auf 0,0 MB/min, lässt der Worker die Restzeitschätzung weg, statt einen
+unbrauchbar großen Wert auszugeben. Zusätzlich wird
 hochgerechnet, ob der Daten-Pool noch ein normales Abfrageintervall zuzüglich
 eines konfigurierbaren Sicherheitspuffers übersteht. Bei einem zu knappen
 Zeitfenster nutzt der Dienst ebenfalls die zehnsekündige Abfrage, auch ohne
