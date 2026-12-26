@@ -58,8 +58,9 @@ The control loop is deterministic:
 2. Query the GraphQL `consumptions` operation.
 3. Find the bucket whose type is `REFILLABLE_DATA`.
 4. Poll every minute while usage is quiet. An observed quota decrease starts
-   10-second activity pulses; near depletion or a rate-based warning also
-   increases polling frequency.
+   10-second activity pulses, and near depletion selects 30-second polling.
+   Measured usage adjusts the refill trigger using the next poll interval and
+   a configurable safety window.
 5. At the fixed threshold (0.05 GB by default), or an earlier rate-adjusted
    threshold during measured heavy use, execute `bookTariffOptionsDirect`
    with tariff option `CCS_92061`.
@@ -100,13 +101,20 @@ quota and keeps 10-second polling active for another two minutes. This captures
 consumption immediately after the refill instead of waiting a full quiet-time
 interval for the next sample. An external quota increase resets the rate
 estimate and preserves a pulse that is already active.
-The daemon projects whether the bucket can survive one normal polling interval
-plus a configurable safety window. If that runway is risky, it uses the
-10-second interval even when no activity pulse is active. The same projection
-raises the refill trigger, so the worker can request a refill before the bucket
-reaches the fixed threshold. When no recent use or rate-based warning exists,
-polling returns to the one-minute interval; the fixed near-empty threshold
-still enables 30-second polling.
+The rate-adjusted refill trigger projects consumption over the interval the
+worker will actually wait next, plus `fast_poll_safety_seconds`. That interval
+is 10 seconds during an activity pulse, 30 seconds near empty, or 60 seconds
+while quiet with the defaults. The formula is `fixed refill threshold +
+smoothed usage rate × (next poll interval + safety window)`. For example, at
+520 MB/min during a 10-second activity pulse with 50 seconds of safety, the
+trigger is about 0.57 GB (`0.05 + 0.52 × 60/60`). A bucket at 0.62 GB stays
+above that trigger. At 1,040 MB/min, the trigger is about 1.09 GB, so the same
+0.62 GB bucket triggers a refill because the estimated use over the next
+minute would consume more than the bucket holds. A trigger above the 1 GB
+maximum is a runway estimate, not a quota value. Using the active 10-second
+interval avoids projecting against the quiet 60-second interval during a
+pulse. The rate forecast changes when refill is requested; activity pulses and
+the fixed near-empty threshold control polling frequency.
 
 A pulse reacts to quota use after Lidl reports it; it cannot predict an
 unobserved download. Before activity is observed, the one-minute quiet interval
@@ -116,7 +124,7 @@ remaining quota within one interval may exhaust it before the worker sees the
 change.
 Shortening `poll_interval_seconds` narrows this blind interval at the cost of
 more Lidl requests. The defaults produce about 60 quota checks per quiet hour
-and up to 360 checks per hour while a pulse or rate warning selects 10-second
+and up to 360 checks per hour while an activity pulse selects 10-second
 polling. Lidl does not publish this API for third-party integrations, so the
 request frequency should be monitored for service errors.
 
@@ -419,7 +427,7 @@ poll_interval_seconds: 60
 near_empty_poll_interval_seconds: 30
 activity_poll_interval_seconds: 10
 activity_pulse_duration_seconds: 120
-fast_poll_safety_seconds: 60
+fast_poll_safety_seconds: 50
 usage_rate_smoothing: 0.5
 verification_delay_seconds: 10
 max_backoff_seconds: 1800
@@ -435,22 +443,35 @@ can replace a bucket that still contains data.
 
 `poll_interval_seconds` sets the quiet-time check interval. After any observed
 quota decrease, the worker polls every `activity_poll_interval_seconds` for at
-least `activity_pulse_duration_seconds`; continued use extends the pulse. A
-rate-based runway warning also selects that faster interval and raises the
-refill trigger above its fixed 0.05 GB floor. With the defaults, the worker
-checks every 60 seconds while quiet and every 10 seconds during an activity
-pulse. These readings cannot reveal a download before the next check, so
+least `activity_pulse_duration_seconds`; continued use extends the pulse. The
+fixed near-empty threshold selects the 30-second interval. With the defaults,
+the worker checks every 60 seconds while quiet and every 10 seconds during an
+activity pulse. These readings cannot reveal a download before the next check, so
 reduce the quiet interval if a one-minute detection window is too long. More
 frequent polling means more requests to Lidl's unpublished API; rate-based
 refills can also consume leftover quota earlier.
 
+The early refill forecast uses the actual next poll interval, not always the
+quiet interval. Its formula is `refill_threshold_gb + smoothed usage rate ×
+(next poll interval + fast_poll_safety_seconds)`. With the defaults, the next
+interval is 10 seconds during a pulse, 30 seconds near empty, or 60 seconds
+while quiet, and the safety window is 50 seconds. At 520 MB/min during a pulse,
+the trigger is about 0.57 GB, so 0.62 GB remains available without a refill
+request. At 1,040 MB/min, the trigger is about 1.09 GB; 0.62 GB then triggers
+because the forecast says that rate could exhaust the bucket within the next
+minute. A threshold above the bucket maximum describes projected consumption;
+it does not mean the bucket contains that much quota. This estimate is
+configurable and cannot guarantee the time Lidl takes to expose a refill.
+
 The configuration format is intentionally limited to a flat YAML mapping of
 scalar values.
 
-`fast_poll_safety_seconds` is added to the normal polling interval when
-projecting future consumption for fast polling and early refill decisions.
-Increase it for bursty or very fast data use. A larger safety window requests
-refill earlier and can leave more unused data in the old bucket.
+`fast_poll_safety_seconds` is added to the next scheduled polling interval
+when projecting future consumption for early refill decisions. Increase it for
+bursty or very fast data use. A larger safety window requests refill earlier
+and can leave more unused data in the old bucket; reducing it preserves more
+quota but increases the chance that usage catches the worker before a refill is
+visible.
 `usage_rate_smoothing` controls the exponential moving average: `1.0` follows
 only the latest observation, while lower values reduce short-lived spikes. The
 same values can be overridden without YAML:
@@ -478,7 +499,7 @@ Typical output:
 INFO Authenticated; token valid for approximately 60 minutes
 INFO Refill bucket: 0.600 GB left of 1.000 GB
 INFO Usage rate: 32.8 MB/min (smoothed); estimated 4.0 minutes remaining
-INFO Fast polling active: 0.130 GB left is within the rate-adjusted 0.247 GB threshold
+INFO Fast polling active: 0.080 GB left is within the fixed near-empty threshold of 0.100 GB
 ```
 
 The service does not log the password, access token, phone number, or complete
@@ -1051,7 +1072,7 @@ poll_interval_seconds: 60
 near_empty_poll_interval_seconds: 30
 activity_poll_interval_seconds: 10
 activity_pulse_duration_seconds: 120
-fast_poll_safety_seconds: 60
+fast_poll_safety_seconds: 50
 usage_rate_smoothing: 0.5
 verification_delay_seconds: 10
 max_backoff_seconds: 1800
@@ -1070,13 +1091,13 @@ erfolgen, obwohl im bisherigen Daten-Pool noch Volumen vorhanden ist.
 Nach jedem beobachteten Rückgang fragt der Worker mindestens
 `activity_pulse_duration_seconds` lang alle
 `activity_poll_interval_seconds` den Daten-Pool ab; weiterer Verbrauch
-verlängert die Abfragephase. Eine Warnung aus der Verbrauchsprognose aktiviert
-dieselbe schnellere Abfrage und erhöht den Nachladegrenzwert über den festen
-Wert von 0,05 GB. Nach bestätigter Nachladung setzt der Worker die
-Quota-Messbasis neu und fragt weitere zwei Minuten alle 10 Sekunden ab. Mit den
-Standardwerten wird bei Ruhe alle 60 Sekunden und während einer Abfragephase
-alle 10 Sekunden geprüft. Ein Download kann erst erkannt werden, nachdem sich
-das gemeldete Datenvolumen geändert hat.
+verlängert die Abfragephase. Der feste Grenzwert für fast leere Pools aktiviert
+das 30-Sekunden-Intervall. Eine Verbrauchsprognose erhöht den Nachladegrenzwert,
+ändert aber nicht selbst das Abfrageintervall. Nach bestätigter Nachladung setzt
+der Worker die Quota-Messbasis neu und fragt weitere zwei Minuten alle 10
+Sekunden ab. Mit den Standardwerten wird bei Ruhe alle 60 Sekunden und während
+einer Abfragephase alle 10 Sekunden geprüft. Ein Download kann erst erkannt
+werden, nachdem sich das gemeldete Datenvolumen geändert hat.
 Wenn einminütige Erkennungslücken zu lang sind, kann das Ruheintervall verkürzt
 werden. Häufigere Abfragen erzeugen mehr Anfragen an Lidls unveröffentlichte
 API.
@@ -1107,11 +1128,21 @@ oder ändern.
 Das Konfigurationsformat ist bewusst auf eine flache YAML-Zuordnung mit
 einfachen Werten beschränkt.
 
-`fast_poll_safety_seconds` wird bei der Verbrauchsprognose zum normalen
-Abfrageintervall addiert und beeinflusst sowohl schnelles Abfragen als auch
-frühe Nachladeentscheidungen. Bei stark schwankendem oder sehr hohem Verbrauch
-kann der Wert erhöht werden. Ein größerer Sicherheitspuffer lädt früher nach
-und kann mehr Restvolumen im alten Daten-Pool übriglassen.
+Die Verbrauchsprognose für frühes Nachladen verwendet das tatsächlich nächste
+Abfrageintervall, nicht immer das Ruheintervall. Die Formel lautet:
+`refill_threshold_gb + geglättete Verbrauchsrate × (nächstes Abfrageintervall +
+fast_poll_safety_seconds)`. Mit den Standardwerten beträgt das Intervall 10
+Sekunden während einer Aktivitätsphase, 30 Sekunden bei fast leerem Daten-Pool
+oder 60 Sekunden im Ruhezustand; der Sicherheitspuffer beträgt 50 Sekunden.
+Bei 520 MB/min während einer Aktivitätsphase liegt der Auslöser bei ungefähr
+0,57 GB. Bei 0,62 GB wird daher noch nicht nachgeladen. Bei 1.040 MB/min liegt
+er bei etwa 1,09 GB. Dann löst 0,62 GB eine Nachladung aus, weil der
+prognostizierte Verbrauch den Daten-Pool innerhalb der nächsten Minute
+aufbrauchen könnte. Ein Grenzwert über dem maximalen Datenvolumen beschreibt
+den prognostizierten Verbrauch und nicht die verfügbare Datenmenge. Ein
+größerer Sicherheitspuffer lädt früher nach und kann mehr Restvolumen im alten
+Daten-Pool übriglassen; ein kleinerer erhält mehr Volumen, erhöht aber das
+Risiko, dass der Verbrauch den Worker vor der sichtbaren Nachladung einholt.
 `usage_rate_smoothing` steuert den exponentiell
 geglätteten Mittelwert: `1.0` folgt nur der neuesten Beobachtung, kleinere Werte
 dämpfen kurzfristige Spitzen. Beide Werte lassen sich auch ohne YAML
@@ -1141,7 +1172,7 @@ Typische Ausgabe:
 INFO Authenticated; token valid for approximately 60 minutes
 INFO Refill bucket: 0.600 GB left of 1.000 GB
 INFO Usage rate: 32.8 MB/min (smoothed); estimated 4.0 minutes remaining
-INFO Fast polling active: 0.130 GB left is within the rate-adjusted 0.247 GB threshold
+INFO Fast polling active: 0.080 GB left is within the fixed near-empty threshold of 0.100 GB
 ```
 
 Der Dienst protokolliert weder Passwort noch Zugriffstoken, Rufnummer oder

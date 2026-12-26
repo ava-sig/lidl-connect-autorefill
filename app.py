@@ -104,7 +104,7 @@ class Config:
     near_empty_poll_interval_seconds: int = 30
     near_empty_threshold_gb: float = 0.10
     refill_threshold_gb: float = 0.05
-    fast_poll_safety_seconds: int = 60
+    fast_poll_safety_seconds: int = 50
     usage_rate_smoothing: float = 0.5
     activity_poll_interval_seconds: int = 10
     activity_pulse_duration_seconds: int = 120
@@ -677,21 +677,29 @@ class RefillDaemon:
                 "reportable precision"
             )
 
-    def _rate_adjusted_refill_threshold(self) -> float | None:
+    def _next_poll_interval(self, left: float, now: float) -> int:
+        if now < self.activity_pulse_until:
+            if left <= self.config.near_empty_threshold_gb:
+                return min(
+                    self.config.activity_poll_interval_seconds,
+                    self.config.near_empty_poll_interval_seconds,
+                )
+            return self.config.activity_poll_interval_seconds
+        if left <= self.config.near_empty_threshold_gb:
+            return self.config.near_empty_poll_interval_seconds
+        return self.config.poll_interval_seconds
+
+    def _rate_adjusted_refill_threshold(
+        self, left: float, now: float
+    ) -> float | None:
         rate = self.usage_rate_gb_per_second
         if not rate or rate <= 0:
             return None
         lookahead = (
-            self.config.poll_interval_seconds
+            self._next_poll_interval(left, now)
             + self.config.fast_poll_safety_seconds
         )
         return self.config.refill_threshold_gb + rate * lookahead
-
-    def _fast_poll_threshold(self) -> float:
-        refill_threshold = self._rate_adjusted_refill_threshold()
-        if refill_threshold is None:
-            return self.config.near_empty_threshold_gb
-        return max(self.config.near_empty_threshold_gb, refill_threshold)
 
     def _record_refill_needed(
         self, now: float, left: float, threshold: float
@@ -745,7 +753,10 @@ class RefillDaemon:
             self.readiness_status = "ready"
             self.has_been_ready = True
 
-        rate_adjusted_refill_threshold = self._rate_adjusted_refill_threshold()
+        now = self.clock()
+        rate_adjusted_refill_threshold = self._rate_adjusted_refill_threshold(
+            left, now
+        )
         refill_trigger_threshold = self.config.refill_threshold_gb
         if rate_adjusted_refill_threshold is not None:
             refill_trigger_threshold = max(
@@ -755,43 +766,19 @@ class RefillDaemon:
 
         if left > refill_trigger_threshold:
             self._finish_refill_needed(
-                self.clock(), "rate-adjusted refill trigger no longer applies"
+                now, "rate-adjusted refill trigger no longer applies"
             )
             self.failures = 0
-            fast_poll_threshold = self._fast_poll_threshold()
-            if left <= fast_poll_threshold:
-                if fast_poll_threshold > self.config.near_empty_threshold_gb:
-                    LOG.info(
-                        "Fast polling active: %.3f GB left is within the "
-                        "rate-adjusted %.3f GB threshold",
-                        left,
-                        fast_poll_threshold,
-                    )
-                else:
-                    LOG.info(
-                        "Fast polling active: %.3f GB left is within the "
-                        "fixed near-empty threshold of %.3f GB",
-                        left,
-                        fast_poll_threshold,
-                    )
-                if (
-                    self.clock() < self.activity_pulse_until
-                    or fast_poll_threshold > self.config.near_empty_threshold_gb
-                ):
-                    return min(
-                        self.config.near_empty_poll_interval_seconds,
-                        self.config.activity_poll_interval_seconds,
-                    )
-                return self.config.near_empty_poll_interval_seconds
-            if self.clock() < self.activity_pulse_until:
-                return self.config.activity_poll_interval_seconds
-            return (
-                self.config.near_empty_poll_interval_seconds
-                if left <= self.config.near_empty_threshold_gb
-                else self.config.poll_interval_seconds
-            )
+            interval = self._next_poll_interval(left, now)
+            if left <= self.config.near_empty_threshold_gb:
+                LOG.info(
+                    "Fast polling active: %.3f GB left is within the fixed "
+                    "near-empty threshold of %.3f GB",
+                    left,
+                    self.config.near_empty_threshold_gb,
+                )
+            return interval
 
-        now = self.clock()
         self._record_refill_needed(now, left, refill_trigger_threshold)
 
         if self.dry_run:
@@ -800,12 +787,16 @@ class RefillDaemon:
 
         needed_for = max(0.0, now - self.refill_needed_since)
         if refill_trigger_threshold > self.config.refill_threshold_gb:
+            poll_interval = self._next_poll_interval(left, now)
             LOG.warning(
                 "Bucket is within the rate-adjusted refill threshold "
-                "(%.3f GB <= %.3f GB); requesting a 1 GB refill after "
+                "(%.3f GB <= %.3f GB; projected over %d-second poll plus "
+                "%d-second safety); requesting a 1 GB refill after "
                 "%.1f seconds in the refill-needed state",
                 left,
                 refill_trigger_threshold,
+                poll_interval,
+                self.config.fast_poll_safety_seconds,
                 needed_for,
             )
         else:

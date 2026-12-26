@@ -447,7 +447,7 @@ class DaemonTests(unittest.TestCase):
 
             def __call__(self):
                 self.calls += 1
-                if self.calls >= 5:
+                if self.calls >= 4:
                     daemon_holder["daemon"].stop()
                     return 61
                 return 0
